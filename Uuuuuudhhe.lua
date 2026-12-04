@@ -249,53 +249,25 @@ local function hasAllRemotes(tbl)
 	return tbl and tbl.Interactable and tbl.SellItem and tbl.BuyItem and tbl.EquipItem and tbl.Detonate and tbl.PlaceBomb and tbl.VehicleLock and tbl.MoneyCode and tbl.ItemCode
 end
 
-local function fetchRemoteFallback()
-	local v4
-
-	pcall(function()
-		local request_3 = request or http_request or syn and syn.request or fluxus and fluxus.request
-		if not request_3 then
-			return
-		end
-
-		local v5 = request_3({
-			Url = "https://api.beanzz.wtf/AutorobEvents.lua",
-			Method = "GET",
-			Headers = { ["x-api-key"] = "beanzz-secret-key-2024" },
-		})
-
-		if v5 and v5.StatusCode == 200 and v5.Body then
-			local chunk = loadstring(v5.Body)
-
-			if chunk then
-				local ok, result = pcall(chunk)
-
-				if ok and type(result) == "table" then
-					v4 = result
-				end
-			end
-		end
-	end)
-
-	return v4
+local function getKnownRemotes()
+	return {
+		Interactable = "cf383dd6-44a2-45fa-9c3c-a98d7bfc3d0b",
+		SellItem = "01984919-e615-45c8-af2a-7616588a51f9",
+		BuyItem = "58d2b4de-4a76-4fdd-ae1b-8cbf62946a6c",
+		EquipItem = "34d67b1e-49a7-4709-9294-16ebc64b1fc6",
+		Detonate = "efc5458a-5fcf-4ffd-a2fd-982a39e06347",
+		PlaceBomb = "e35f3474-9e22-4fe4-9f0a-48a303241bf1",
+		VehicleLock = "59a61944-23f6-41a0-ae20-4d62376f073f",
+		MoneyCode = "Ljv",
+		ItemCode = "OZp",
+	}
 end
 
 v3 = scanRemotes()
 
 v3 = v3 or scanRemotes()
 
-if not hasAllRemotes(v3) then
-	local v4 = fetchRemoteFallback()
-
-	if v4 then
-		for k, v5 in pairs(v4) do
-			if v3[k] ~= nil then
-				continue
-			end
-			v3[k] = v5
-		end
-	end
-end
+local knownRemotes = getKnownRemotes()
 
 for key, value in pairs(v3) do
 	beanzDebug("remote data:", key, "=", value)
@@ -313,6 +285,18 @@ if not v3.RemoteFolder then
 end
 
 local v4 = ReplicatedStorage:FindFirstChild(v3.RemoteFolder) or ReplicatedStorage:WaitForChild(v3.RemoteFolder, 10)
+beanzDebug("remote folder:", v3.RemoteFolder, "found:", v4 ~= nil)
+
+for key, knownValue in pairs(knownRemotes) do
+	local scanned = v3[key]
+	local isRemote = key ~= "MoneyCode" and key ~= "ItemCode"
+
+	if scanned == nil or (isRemote and v4 and not v4:FindFirstChild(scanned)) then
+		beanzDebug("using known value for", key, ":", knownValue, "| scanned:", scanned)
+		v3[key] = knownValue
+	end
+end
+
 local tbl = {}
 tbl.rob = v3.Interactable and (v4:FindFirstChild(v3.Interactable) or v4:WaitForChild(v3.Interactable, 5))
 tbl.sell = v3.SellItem and (v4:FindFirstChild(v3.SellItem) or v4:WaitForChild(v3.SellItem, 5))
@@ -3224,7 +3208,10 @@ while true do
 					notify("Error", "Buy remote not found, cannot buy items.")
 					return false
 				end
-				tbl.buy:FireServer(detonateItem, "Dealer")
+				local fired, fireError = pcall(function()
+					tbl.buy:FireServer(detonateItem, "Dealer")
+				end)
+				beanzDebug("buy fired:", fired, fireError or "", detonateItem, tbl.buy:GetFullName(), "money before:", v10)
 
 				for i = 1, 24 do
 					task.wait(0.05)
@@ -3240,6 +3227,7 @@ while true do
 					end
 				end
 
+				beanzDebug("buy not confirmed, money before:", v10, "after:", getMoney())
 				return false
 			end
 
@@ -3251,7 +3239,12 @@ while true do
 
 				for _, v11 in ipairs(list) do
 					if tbl.sell then
-						tbl.sell:FireServer(v11, "Dealer")
+						local fired, fireError = pcall(function()
+							tbl.sell:FireServer(v11, "Dealer")
+						end)
+						beanzDebug("sell fired:", fired, fireError or "", v11, tbl.sell:GetFullName())
+					else
+						warn("[Debug] sell remote missing")
 					end
 
 					task.wait(0.05)
@@ -3265,6 +3258,7 @@ while true do
 					end
 				end
 
+				beanzDebug("sell not confirmed, money before:", v10, "after:", getMoney())
 				return false
 			end
 
