@@ -1,1032 +1,18 @@
-local guardNoop, hubLog -- both set in the big mom module
-
--- ============================================================================
--- 1. Anti-tamper
--- ============================================================================
-
-if getgenv().__TensenGuardV == nil then
-	getgenv().__TensenGuardV = 3
-	local hooksUsable = type(hookfunction) == "function" and type(newcclosure) == "function"
-
-	local TOOL_SEVERITY = {
-		["Infinite Yield"] = "ignore",
-		["SimpleSpy (Beta/V3)"] = "soft",
-		Cobalt = "soft",
-		["Dex++"] = "soft",
-		["Dex family"] = "soft",
-		["HTTP Spy"] = "hard",
-		["Remote Spy"] = "hard",
-		Hydroxide = "hard",
-	}
-
-	local TOOL_NAME_PATTERNS = {
-		{ "http spy", "HTTP Spy" },
-		{ "httpspy", "HTTP Spy" },
-		{ "remotespy", "Remote Spy" },
-		{ "remote spy", "Remote Spy" },
-		{ "hydroxide", "Hydroxide" },
-	}
-
-	-- walks a GUI tree (up to maxDepth) looking for known spy/explorer tools; returns their names
-	local function scanForTools(root, maxDepth, yieldEvery)
-		if not maxDepth then
-			return
-		end
-
-		local found = {}
-		local seen = {}
-
-		local function addFound(toolName)
-			if not seen[toolName] then
-				seen[toolName] = true
-				found[#found + 1] = toolName
-			end
-		end
-
-		if rawget(getgenv(), "SimpleSpyExecuted") == true then
-			addFound("SimpleSpy (Beta/V3)")
-		end
-
-		if rawget(getgenv(), "IY_LOADED") == true then
-			addFound("Infinite Yield")
-		end
-
-		if rawget(getgenv(), "CobaltInitialized") == true or type(rawget(getgenv(), "Cobalt")) == "table" then
-			addFound("Cobalt")
-		end
-
-		local roots = {}
-		local rootSeen = {}
-
-		local function addRoot(getRoot)
-			local ok, result = pcall(getRoot)
-
-			if ok and typeof(result) == "Instance" and not rootSeen[result] then
-				rootSeen[result] = true
-				roots[#roots + 1] = result
-			end
-		end
-
-		if root ~= nil then
-			addRoot(function()
-				return root
-			end)
-		else
-			addRoot(function()
-				return game:GetService("CoreGui")
-			end)
-
-			if type(gethui) == "function" then
-				addRoot(gethui)
-			end
-		end
-
-		-- records a tool when an instance's name or text matches a known tool pattern
-		local function matchToolText(instance)
-			local name = instance.Name
-
-			if instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox") then
-				name ..= " " .. instance.Text
-			end
-
-			local name = string.lower(name)
-
-			for _, pattern in ipairs(TOOL_NAME_PATTERNS) do
-				if string.find(name, pattern[1], 1, true) then
-					addFound(pattern[2])
-				end
-			end
-		end
-
-		-- checks one instance for the marks a tool leaves (Dex++ folders, explorer search boxes, ...)
-		local function inspect(instance)
-			local name = instance.Name
-			matchToolText(instance)
-
-			if name:sub(1, 5) == "_DPP_" then
-				if instance:IsA("ScreenGui") then
-					addFound("Dex++")
-				end
-			elseif name == "ExplorerItems" and instance:IsA("Folder") then
-				local toolBar = instance:FindFirstChild("ToolBar")
-				local searchFrame = toolBar and toolBar:FindFirstChild("SearchFrame")
-				local searchBox = searchFrame and searchFrame:FindFirstChild("SearchBox")
-
-				if
-					searchBox
-					and searchBox:IsA("TextBox")
-					and searchBox.PlaceholderText == "Search workspace"
-					and instance:FindFirstChild("List")
-					and instance:FindFirstChild("ScrollCorner")
-				then
-					addFound("Dex family")
-				end
-			end
-		end
-
-		pcall(function()
-			local stack = {}
-			local depths = {}
-			local top = 0
-
-			for _, startRoot in ipairs(roots) do
-				top += 1
-				stack[top] = startRoot
-				depths[top] = 0
-			end
-
-			local count = 0
-
-			while top > 0 do
-				local node = stack[top]
-				local depth = depths[top]
-				stack[top] = nil
-				depths[top] = nil
-				top -= 1
-				inspect(node)
-
-				if depth < maxDepth then
-					local children = node:GetChildren()
-					local childDepth = depth + 1
-
-					for i = 1, #children do
-						top += 1
-						stack[top] = children[i]
-						depths[top] = childDepth
-					end
-				end
-
-				count += 1
-
-				if yieldEvery and count % yieldEvery == 0 then
-					task.wait()
-				end
-			end
-		end)
-
-		return found
-	end
-
-	-- worst severity among the found tools ("hard" beats "soft", "ignore" is skipped) and their names
-	local function classifyTools(toolNames)
-		local names = {}
-		local severity = nil
-
-		for _, toolName in ipairs(toolNames) do
-			local level = TOOL_SEVERITY[toolName] or "soft"
-
-			if level == "ignore" then
-				continue
-			end
-
-			names[#names + 1] = toolName
-
-			if level == "hard" then
-				severity = "hard"
-			elseif severity == nil then
-				severity = "soft"
-			end
-		end
-
-		return severity, table.concat(names, ", ")
-	end
-
-	local punished = false
-
-	-- on a hard trip: clears the clipboard and replaces syn.request, http.request and Drawing.new with no-ops
-	local function sabotageEnvironment()
-		local wrapC = type(newcclosure) == "function" and newcclosure or function(fn)
-			return fn
-		end
-
-		local noop = wrapC(function() end)
-
-		pcall(function()
-			if type(setclipboard) == "function" then
-				setclipboard("")
-			end
-		end)
-
-		pcall(function()
-			if type(syn) == "table" then
-				syn.request = noop
-			end
-		end)
-
-		pcall(function()
-			if type(http) == "table" then
-				http.request = noop
-			end
-		end)
-
-		pcall(function()
-			if type(Drawing) ~= "table" then
-				return
-			end
-
-			Drawing.new = wrapC(function()
-				return setmetatable({}, {
-					__index = function()
-						return function() end
-					end,
-					__newindex = function() end,
-				})
-			end)
-		end)
-	end
-
-	-- leaves a TENSEN_CAUGHT_YOU.txt note in the workspace folder
-	local function leaveCaughtFile()
-		local tensenWF = getgenv().__TensenWF or writefile
-
-		if type(tensenWF) == "function" then
-			pcall(
-				tensenWF,
-				"TENSEN_CAUGHT_YOU.txt",
-				"Tensen anti-tamper tripped. The chunk never left this machine. - Tensen"
-			)
-		end
-	end
-
-	-- kicks the player once with a reason (falls back to shutting the game); a hard trip also sabotages the
-	-- executor
-	local function punish(severity, reason)
-		if punished then
-			return
-		end
-
-		punished = true
-
-		local message
-
-		if severity == "hard" then
-			message = "[Tensen] Anti-tamper triggered: " .. tostring(reason)
-			pcall(sabotageEnvironment)
-			pcall(leaveCaughtFile)
-		else
-			message = "[Tensen] Blocked: " .. tostring(reason) .. "\nClose reverse-engineering tools and rejoin."
-		end
-
-		local kicked = false
-
-		pcall(function()
-			local localPlayer = game:GetService("Players").LocalPlayer
-
-			if localPlayer then
-				localPlayer:Kick(message)
-				kicked = true
-			end
-		end)
-
-		if not kicked then
-			pcall(function()
-				game:Shutdown()
-			end)
-		end
-	end
-
-	local PROBE = {}
-	local PROBE_REPLY = {}
-	local installedHooks = {}
-	local tensenHookStatus = {}
-	getgenv().__TensenHookStatus = tensenHookStatus
-	local protectedFunctions = setmetatable({}, { __mode = "k" })
-
-	-- true when the hook for `name` answers the probe, i.e. it really got installed
-	local function verifyHook(name, getTarget)
-		local ok, result = pcall(getTarget)
-		local probeOk = false
-		ok = ok and type(result) == "function"
-		local probeReply = nil
-
-		if ok then
-			probeOk, probeReply = pcall(result, PROBE)
-		end
-
-		if not probeOk or probeReply ~= PROBE_REPLY then
-			tensenHookStatus[name] = "not installed - blocked or unsupported"
-			return false
-		end
-
-		tensenHookStatus[name] = "installed"
-		installedHooks[name] = getTarget
-		return true
-	end
-
-	local function tensenProtect(fn)
-		if type(fn) == "function" then
-			protectedFunctions[fn] = true
-		end
-
-		return fn
-	end
-
-	getgenv().__TensenProtect = tensenProtect
-	tensenProtect(scanForTools)
-	tensenProtect(classifyTools)
-	tensenProtect(function()
-		error("[Tensen] anti-tamper trap reached (the original freezes the client here)")
-	end)
-	tensenProtect(punish)
-	tensenProtect(sabotageEnvironment)
-	tensenProtect(leaveCaughtFile)
-
-	-- broken in the dump: the hook call never runs, so no tripwire is ever installed (always nil)
-	local function installTripwire(_name, _getTarget, _severity)
-		return nil
-	end
-
-	-- hooks a debug function so using it on a protected function punishes, other calls pass through
-	local function guardDebugFunction(name, getTarget)
-		if not hooksUsable then
-			return nil
-		end
-
-		local ok, result = pcall(getTarget)
-
-		if not ok or type(result) ~= "function" then
-			return nil
-		end
-
-		local original = nil
-
-		local hookOk, originalFn = pcall(function()
-			return hookfunction(
-				result,
-				newcclosure(function(target, ...)
-					if target == PROBE then
-						return PROBE_REPLY
-					end
-
-					if type(target) == "function" and protectedFunctions[target] then
-						task.spawn(punish, "hard", name)
-						return
-					end
-
-					if type(original) == "function" then
-						return original(target, ...)
-					end
-				end)
-			)
-		end)
-
-		if not hookOk or type(originalFn) ~= "function" then
-			return nil
-		end
-
-		original = originalFn
-
-		if not verifyHook(name, getTarget) then
-			return nil
-		end
-
-		return originalFn
-	end
-
-	-- true when a file under Tensen Hub/ looks like ours (autoload name, or a config that decodes as JSON)
-	local function isValidHubFile(path)
-		local valid = false
-
-		pcall(function()
-			if type(readfile) ~= "function" then
-				valid = true
-				return
-			end
-
-			local content = readfile(path)
-
-			if type(content) ~= "string" then
-				return
-			end
-
-			if string.find(path, "autoload%.txt$") then
-				valid = #content < 256 and string.find(content, "%c") == nil
-			else
-				local ok, result = pcall(function()
-					return game:GetService("HttpService"):JSONDecode(content)
-				end)
-
-				valid = ok == true and type(result) == "table"
-			end
-		end)
-
-		return valid
-	end
-
-	-- hooks writefile/appendfile: writes outside "Tensen Hub/" are dropped, invalid files written there are
-	-- deleted
-	local function guardFileWrite(name, getTarget)
-		if not hooksUsable then
-			return nil
-		end
-
-		local ok, result = pcall(getTarget)
-
-		if not ok or type(result) ~= "function" then
-			return nil
-		end
-
-		local original = nil
-
-		local hookOk, originalFn = pcall(function()
-			return hookfunction(
-				result,
-				newcclosure(function(path, content, ...)
-					if path == PROBE then
-						return PROBE_REPLY
-					end
-
-					if type(path) ~= "string" or string.sub(path, 1, 11) ~= "Tensen Hub/" then
-						return
-					end
-
-					local results = {}
-
-					if type(original) == "function" then
-						results = { original(path, content, ...) }
-					end
-
-					if not isValidHubFile(path) then
-						pcall(function()
-							if type(delfile) == "function" then
-								delfile(path)
-							end
-						end)
-
-						return
-					end
-
-					return table.unpack(results)
-				end)
-			)
-		end)
-
-		if not hookOk or type(originalFn) ~= "function" then
-			return nil
-		end
-
-		original = originalFn
-
-		if not verifyHook(name, getTarget) then
-			return nil
-		end
-
-		return originalFn
-	end
-
-	local HUB_FOLDER = string.gsub("Tensen Hub/", "[/\\]+$", "")
-
-	-- deletes files in a folder that are not valid hub files (isValidHubFile)
-	local function purgeInvalidFiles(folder)
-		if type(listfiles) ~= "function" then
-			return
-		end
-
-		local ok, result = pcall(listfiles, folder)
-
-		if not ok or type(result) ~= "table" then
-			return
-		end
-
-		for _, path in ipairs(result) do
-			if type(path) ~= "string" then
-				continue
-			end
-
-			local isFolderOk, isFolder = pcall(function()
-				return type(isfolder) == "function" and isfolder(path)
-			end)
-
-			if isFolderOk and isFolder then
-				purgeInvalidFiles(path)
-			elseif not isValidHubFile(path) then
-				pcall(function()
-					if type(delfile) == "function" then
-						delfile(path)
-					end
-				end)
-			end
-
-			task.wait()
-		end
-	end
-
-	-- 0-2 score for how much fn looks like a Lua wrapper posing as a C function (a hook)
-	getgenv().__TensenIsWrapped = function(fn)
-		local kind = type(fn)
-
-		if kind ~= "function" then
-			return 0
-		end
-
-		if type(iscclosure) ~= "function" then
-			return 0
-		end
-
-		local ok, result = pcall(iscclosure, fn)
-
-		if not ok or result ~= true then
-			return 0
-		end
-
-		local hasDebugInfo = type(debug) == "table" and type(debug.info) == "function"
-		local score = 0
-
-		if hasDebugInfo then
-			local infoOk, source = pcall(debug.info, fn, "s")
-
-			if infoOk and type(source) == "string" and source ~= "" and source ~= "[C]" then
-				score = 1
-			end
-		end
-
-		local callOk, callErr = pcall(fn, PROBE, PROBE)
-
-		if not callOk and type(callErr) == "string" and string.find(callErr, ":%d+:") then
-			score += 1
-		end
-
-		return score
-	end
-
-	getgenv().__TensenWF = getgenv().__TensenWF or writefile
-	getgenv().__TensenGC = getgenv().__TensenGC or getgc
-
-	-- the files at the executor's workspace root, or nil
-	local function listRootFiles()
-		if type(listfiles) ~= "function" then
-			return nil
-		end
-
-		for _, path in ipairs({ "", "." }) do
-			local ok, result = pcall(listfiles, path)
-
-			if ok and type(result) == "table" then
-				return result
-			end
-		end
-
-		return nil
-	end
-
-	-- deletes root files whose name matches fileName apart from trailing digits (copies of the dump)
-	local function deleteLookalikeFiles(fileName, paths)
-		if type(delfile) ~= "function" or type(fileName) ~= "string" then
-			return
-		end
-
-		fileName = string.match(fileName, "([^/\\]+)$") or fileName
-		local stem = string.match(fileName, "^(.-)%d*%.[^.]*$") or fileName
-
-		if stem == "" or #stem < 3 then
-			return
-		end
-
-		if type(paths) ~= "table" then
-			paths = listRootFiles()
-
-			if not paths then
-				return
-			end
-		end
-
-		for _, path in ipairs(paths) do
-			if string.sub(string.match(path, "([^/\\]+)$") or path, 1, #stem) == stem then
-				pcall(delfile, path)
-			end
-		end
-	end
-
-	-- finds a loadstring-like function among fn's upvalues (it compiles "return 1"); nil if none
-	local function findLoadstringUpvalue(fn)
-		if type(debug) ~= "table" or type(debug.getupvalues) ~= "function" then
-			return nil
-		end
-
-		local ok, result = pcall(debug.getupvalues, fn)
-
-		if not ok or type(result) ~= "table" then
-			return nil
-		end
-
-		for _, upvalue in pairs(result) do
-			if type(upvalue) ~= "function" or upvalue == fn then
-				continue
-			end
-
-			local compiledOk, compiled = pcall(upvalue, "return 1")
-
-			if compiledOk and type(compiled) == "function" then
-				local ranOk, ranResult = pcall(compiled)
-
-				if ranOk and ranResult == 1 then
-					return upvalue
-				end
-			end
-		end
-
-		return nil
-	end
-
-	local loadstringFn = rawget(getgenv(), "loadstring")
-
-	if type(loadstringFn) ~= "function" then
-		loadstringFn = loadstring
-	end
-
-	local dumpCheckRan, dumpHookFound, dumpFile, rootFiles = pcall(function(candidate)
-		local cannotCheck = type(candidate) ~= "function" or type(readfile) ~= "function"
-
-		if cannotCheck then
-			return false
-		end
-
-		local filesBefore = listRootFiles()
-
-		if not filesBefore then
-			return false
-		end
-
-		local existedBefore = {}
-
-		for _, file in ipairs(filesBefore) do
-			existedBefore[file] = true
-		end
-
-		local bait = "TSNBAIT" .. tostring(math.random(1, 1e9)) .. tostring({}):gsub("%W", "")
-		pcall(candidate, "--[[" .. bait .. string.rep("A", 65536) .. "]] return 1")
-		local filesAfter = listRootFiles()
-
-		if not filesAfter then
-			return false
-		end
-
-		local newFiles = {}
-		local suspectFiles = {}
-
-		for _, file in ipairs(filesAfter) do
-			if not existedBefore[file] then
-				newFiles[#newFiles + 1] = file
-			elseif type(file) == "string" then
-				local lower = string.lower(file)
-
-				if string.find(lower, "loadstring", 1, true) or string.find(lower, "dump", 1, true) then
-					suspectFiles[#suspectFiles + 1] = file
-				end
-			end
-		end
-
-		local canDelete = type(delfile) == "function"
-
-		for _, paths in ipairs({ newFiles, suspectFiles }) do
-			for _, path in ipairs(paths) do
-				local ok, result = pcall(readfile, path)
-
-				if ok and type(result) == "string" and string.find(result, bait, 1, true) then
-					if canDelete then
-						pcall(delfile, path)
-					end
-
-					return true, path, filesAfter
-				end
-			end
-		end
-
-		return false
-	end, loadstringFn)
-	local dumpHooked = dumpCheckRan and dumpHookFound
-	local realLoadstring = nil
-
-	if dumpHooked then
-		realLoadstring = findLoadstringUpvalue(loadstringFn)
-
-		if not realLoadstring then
-			pcall(deleteLookalikeFiles, dumpFile, rootFiles)
-
-			getgenv().__TensenLS = function()
-				return nil
-			end
-
-			punish("hard", "loadstring dump hook")
-			return
-		end
-	end
-
-	getgenv().__TensenLS = realLoadstring or getgenv().__TensenLS or loadstringFn
-
-	-- tools that announce themselves through globals (SimpleSpy, ...)
-	local function globalToolMarkers()
-		local found = {}
-
-		if rawget(getgenv(), "SimpleSpyExecuted") == true then
-			found[#found + 1] = "SimpleSpy (Beta/V3)"
-		end
-
-		if rawget(getgenv(), "IY_LOADED") == true then
-			found[#found + 1] = "Infinite Yield"
-		end
-
-		if rawget(getgenv(), "CobaltInitialized") == true or type(rawget(getgenv(), "Cobalt")) == "table" then
-			found[#found + 1] = "Cobalt"
-		end
-
-		return found
-	end
-
-	-- the tool name an instance's name/text points at, or nil
-	local function toolFromGuiText(instance)
-		local name = instance.Name
-
-		if instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox") then
-			name ..= " " .. instance.Text
-		end
-
-		local name = string.lower(name)
-
-		for _, pattern in ipairs(TOOL_NAME_PATTERNS) do
-			if string.find(name, pattern[1], 1, true) then
-				return pattern[2]
-			end
-		end
-
-		return nil
-	end
-
-	local toolsFound = scanForTools(nil, 6)
-	local foundSeverity, foundList = classifyTools(toolsFound)
-
-	if foundSeverity then
-		punish(foundSeverity, foundList)
-		return
-	end
-
-	-- watches a GUI root and punishes as soon as a spy tool's window appears in it
-	local function watchGuiRoot(getRoot)
-		local rootOk, rootGui = pcall(getRoot)
-
-		if not rootOk or typeof(rootGui) ~= "Instance" then
-			return
-		end
-
-		pcall(function()
-			rootGui.DescendantAdded:Connect(function(descendant)
-				pcall(function()
-					local toolName = toolFromGuiText(descendant)
-
-					if toolName then
-						local severity, names = classifyTools({ toolName })
-
-						if severity then
-							punish(severity, names)
-						end
-
-						return
-					end
-
-					local name = descendant.Name
-
-					if name:sub(1, 5) == "_DPP_" or name == "ExplorerItems" then
-						task.delay(1, function()
-							local severity, names = classifyTools(scanForTools(descendant))
-
-							if severity then
-								punish(severity, names)
-							end
-						end)
-					end
-				end)
-			end)
-		end)
-	end
-
-	local function getCoreGui()
-		return game:GetService("CoreGui")
-	end
-
-	watchGuiRoot(getCoreGui)
-
-	if type(gethui) == "function" then
-		watchGuiRoot(gethui)
-	end
-
-	task.spawn(function()
-		while task.wait(15) do
-			local severity, names = classifyTools(globalToolMarkers())
-
-			if severity then
-				punish(severity, names)
-				break
-			end
-		end
-	end)
-
-	local hashEntry = {
-		"getscripthash",
-		function()
-			return getscripthash
-		end,
-	}
-
-	local dumpEntry = {
-		"dumpstring",
-		function()
-			return dumpstring
-		end,
-	}
-
-	for _, entry in ipairs({
-		{
-			"getsenv",
-			function()
-				return getsenv
-			end,
-		},
-		{
-			"getscriptclosure",
-			function()
-				return getscriptclosure
-			end,
-		},
-		{
-			"getscriptbytecode",
-			function()
-				return getscriptbytecode
-			end,
-		},
-		hashEntry,
-		dumpEntry,
-		{
-			"decompile",
-			function()
-				return decompile
-			end,
-		},
-		{
-			"saveinstance",
-			function()
-				return saveinstance
-			end,
-		},
-		{
-			"getreg",
-			function()
-				return getreg
-			end,
-		},
-	}) do
-		installTripwire(entry[1], entry[2], "hard")
-	end
-
-	local getgc_ = installTripwire("getgc", function()
-		return getgc
-	end, "soft")
-
-	if getgc_ then
-		getgenv().__TensenGC = getgc_
-	end
-
-	task.delay(0, function()
-		local writefile_ = guardFileWrite("writefile", function()
-			return writefile
-		end)
-
-		if writefile_ then
-			getgenv().__TensenWF = writefile_
-		end
-	end)
-
-	task.spawn(function()
-		while true do
-			local folderOk, isFolder = pcall(function()
-				return type(isfolder) == "function" and isfolder(HUB_FOLDER)
-			end)
-
-			if folderOk and isFolder then
-				pcall(purgeInvalidFiles, HUB_FOLDER)
-			end
-
-			task.wait(20)
-		end
-	end)
-
-	if hooksUsable then
-		task.delay(30, function()
-			local getprotoEntry = {
-				"debug.getproto",
-				function()
-					return debug and debug.getproto
-				end,
-			}
-
-			for _, entry in ipairs({
-				{
-					"debug.getupvalue",
-					function()
-						return debug and debug.getupvalue
-					end,
-				},
-				{
-					"debug.getupvalues",
-					function()
-						return debug and debug.getupvalues
-					end,
-				},
-				{
-					"debug.setupvalue",
-					function()
-						return debug and debug.setupvalue
-					end,
-				},
-				getprotoEntry,
-				{
-					"debug.getprotos",
-					function()
-						return debug and debug.getprotos
-					end,
-				},
-				{
-					"debug.getconstant",
-					function()
-						return debug and debug.getconstant
-					end,
-				},
-				{
-					"debug.getconstants",
-					function()
-						return debug and debug.getconstants
-					end,
-				},
-				{
-					"debug.setconstant",
-					function()
-						return debug and debug.setconstant
-					end,
-				},
-			}) do
-				guardDebugFunction(entry[1], entry[2])
-			end
-		end)
-	end
-
-	if hooksUsable then
-		task.spawn(function()
-			while task.wait(11) do
-				if punished then
-					break
-				end
-
-				local missing = nil
-
-				for k, getter in pairs(installedHooks) do
-					local getOk, current = pcall(getter)
-
-					if not getOk or type(current) ~= "function" then
-						missing = k
-						break
-					end
-
-					local probeOk, reply = pcall(current, PROBE)
-
-					if not probeOk or reply ~= PROBE_REPLY then
-						missing = k
-						break
-					end
-
-					missing = nil
-				end
-
-				if missing then
-					punish("hard", "trap removed (" .. missing .. ")")
-					break
-				end
-			end
-		end)
-	end
+if not game:IsLoaded() then
+	game.Loaded:Wait()
 end
-
--- ============================================================================
--- 2. Startup
--- ============================================================================
 
 repeat
 	task.wait()
-until game:IsLoaded()
+until game:IsLoaded() and game:GetService("Players").LocalPlayer
 
--- reads the executor name, nothing uses it
-if getexecutorname then
-	getexecutorname()
-end
-
--- ============================================================================
--- 3. Big Mom module
--- ============================================================================
+local guardNoop, hubLog
 
 do
 	local function noop() end
 	guardNoop = noop
-	hubLog = noop -- logging is off
+	hubLog = noop
 
-	-- sets up every Big Mom helper on getgenv() and starts its loops; StartBigMom runs it in a pcall
 	local function initBigMom()
 		local bigMomLog
 		local ReplicatedStorage, RunService, VirtualInputManager, Workspace, getCharacter, stopAttach, stopTween
@@ -1065,10 +51,6 @@ do
 			VirtualInputManager = cloneref(Instance.new("VirtualInputManager"))
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.1 Big Mom / player, character and run generation
-		-- --------------------------------------------------------------------
-
 		local Players = game:GetService("Players")
 		local localPlayer = Players.LocalPlayer
 		localPlayer:WaitForChild("PlayerGui")
@@ -1103,15 +85,10 @@ do
 			getgenv().releaseFirebreathMovement()
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.2 Big Mom / firebreath hold, executor, ground memory
-		-- --------------------------------------------------------------------
-
 		do
 			local heldRoot = nil
 			local heldRootWasAnchored = nil
 
-			-- lets go of the root the firebreath hold anchored and restores its Anchored state
 			getgenv().releaseFirebreathMovement = function()
 				if heldRoot and heldRoot.Parent then
 					heldRoot.AssemblyLinearVelocity = Vector3.zero
@@ -1125,8 +102,6 @@ do
 
 			local releaseFirebreathMovement = getgenv().releaseFirebreathMovement
 
-			-- while a block is pinned (BreathBlocking/ReactBlockPin), anchors the root in place; false when
-			-- not holding
 			getgenv().firebreathMovementHeld = function()
 				local character = localPlayer.Character
 				local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -1171,7 +146,6 @@ do
 		getgenv().ExecutorName = getexecutorname and getexecutorname() or "Unknown Executor"
 		getgenv().MobileExecutors = getgenv().MobileExecutors or { "Delta", "Arceus" }
 
-		-- true (with the name) when the executor is a mobile one
 		getgenv().isMobileExecutor = function()
 			local executorName = string.lower(tostring(getgenv().ExecutorName or ""))
 
@@ -1203,7 +177,6 @@ do
 
 			getgenv().ClearNormalizeMemo = clearNormalizeMemo
 
-			-- lowercased move name with everything but letters and digits stripped (memoised)
 			getgenv().normalizeMoveName = function(moveName)
 				local key = tostring(moveName or "")
 				local cached = memo[key]
@@ -1226,7 +199,6 @@ do
 			end
 		end
 
-		-- destroys the body movers / forces on an instance so nothing keeps pushing it
 		getgenv().ClearMovementForces = function(instance)
 			if not instance or not instance.Parent then
 				return
@@ -1262,7 +234,6 @@ do
 		getgenv().GroundY = nil
 		getgenv().GroundYAt = 0
 
-		-- true when dodges should use the remembered floor height (forced, or on mobile executors)
 		getgenv().useGroundMemory = function()
 			if getgenv().GroundYForce == true then
 				return true
@@ -1275,7 +246,6 @@ do
 			return getgenv().isMobileExecutor() == true
 		end
 
-		-- true while a dodge, an evade or a reaction owns the character's height
 		getgenv().altitudeIsOwned = function()
 			return (
 				getgenv().EvadingBoss
@@ -1292,7 +262,6 @@ do
 			) == true
 		end
 
-		-- the floor height remembered recently (stood on, or before a dodge) and where it came from
 		getgenv().rememberedGroundY = function()
 			local now = tick()
 			local groundYMaxAge = getgenv().GroundYMaxAge or 30
@@ -1309,10 +278,6 @@ do
 		end
 
 		getgenv().MobileGroundY = getgenv().MobileGroundY or 233.6
-
-		-- --------------------------------------------------------------------
-		-- 3.3 Big Mom / stage names and finding the boss
-		-- --------------------------------------------------------------------
 
 		local getText
 
@@ -1332,8 +297,6 @@ do
 				end
 			end
 
-			-- the known floor height of the current stage (+ MobileGroundLift), the floor itself, and the
-			-- stage
 			getgenv().mobileGroundY = function()
 				local mobileGroundY = getgenv().MobileGroundY
 				local mobileGroundByStage = getgenv().MobileGroundByStage or {}
@@ -1350,8 +313,6 @@ do
 				return mobileGroundY + (getgenv().MobileGroundLift or 10), mobileGroundY, cleanStageName
 			end
 
-			-- picks the floor Y to dodge onto: the remembered floor or the known stage floor when the ray
-			-- looks wrong
 			getgenv().dodgeGroundY = function(rayY, label)
 				if not getgenv().useGroundMemory() then
 					return rayY
@@ -1491,7 +452,6 @@ do
 			getgenv().LandRate = getgenv().LandRate or 0.05
 			getgenv().LandDrop = getgenv().LandDrop or 3
 
-			-- stops all movement and drops the character onto the ground below; returns whether it landed
 			getgenv().LandOnGround = function(reason)
 				local character = localPlayer.Character
 				local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -1718,7 +678,6 @@ do
 			return string.upper(trimmed)
 		end
 
-		-- true when the stage name is one of the boss stages
 		getgenv().isBossStage = function(stageName)
 			local cleaned = getgenv().cleanStageName(stageName)
 
@@ -1775,7 +734,6 @@ do
 
 		getgenv().BigMomExactName = getgenv().BigMomExactName == true
 
-		-- is this NPC Big Mom (by exact name list, or loosely by name)
 		getgenv().isBigMomNPC = function(npc)
 			if not npc then
 				return false
@@ -1807,7 +765,6 @@ do
 			return false
 		end
 
-		-- Big Mom's model and humanoid in workspace.NPCs, or nil
 		getgenv().findBigMom = function()
 			local npcs = Workspace:FindFirstChild("NPCs")
 
@@ -1831,7 +788,6 @@ do
 
 		getgenv().BigMomPosAttr = getgenv().BigMomPosAttr or "realPos"
 
-		-- Big Mom's real CFrame (her realPos value when present), and where it came from
 		getgenv().bigMomCFrame = function(target)
 			local bigMom = target or getgenv().findBigMom()
 
@@ -1904,10 +860,6 @@ do
 
 		getgenv().BarrierProbePad = getgenv().BarrierProbePad or 3
 
-		-- --------------------------------------------------------------------
-		-- 3.4 Big Mom / barriers, ground and ceilings
-		-- --------------------------------------------------------------------
-
 		getgenv().isBarrierPart = function(part)
 			if not part then
 				return false
@@ -1939,7 +891,6 @@ do
 
 		getgenv().GroundDropOffset = getgenv().GroundDropOffset or 4
 
-		-- Y of the first non-barrier floor under origin, and the part hit
 		getgenv().FindNonBarrierGroundY = function(origin, ignoreList)
 			if not origin then
 				return nil
@@ -1983,7 +934,6 @@ do
 			return nil
 		end
 
-		-- true (plus part and position) when a barrier part sits between from and to
 		getgenv().BarrierBetween = function(from, to, ignoreList)
 			if not from or not to then
 				return false
@@ -2035,7 +985,6 @@ do
 
 		getgenv().KingCeilingGap = getgenv().KingCeilingGap or 20
 
-		-- Y of the lowest ceiling above origin, 999999 when open sky
 		getgenv().GetLowestCeilingY = function(origin, params, ignoreList)
 			if ignoreList and #ignoreList > 0 then
 				local raycastParams = RaycastParams.new()
@@ -2070,10 +1019,6 @@ do
 		getgenv().IgnoredNPCNames = getgenv().IgnoredNPCNames or { "Reinforcement", "Operator", "Technician" }
 		getgenv().CarryingReinforcement = false
 
-		-- --------------------------------------------------------------------
-		-- 3.5 Big Mom / tween state, ground snapping, face-mouse toggle
-		-- --------------------------------------------------------------------
-
 		local tweenState = { Enabled = false, Gyro = nil, Vel = nil, Conn = nil, Gen = 0, AtGoal = false }
 		getgenv().__TensenTweenState = tweenState
 		getgenv().LastTweenRequest = nil
@@ -2086,7 +1031,6 @@ do
 		getgenv().TweenGroundLog = getgenv().TweenGroundLog == true
 		getgenv().TweenGroundLogRate = getgenv().TweenGroundLogRate or 1
 
-		-- keeps a tween target at the current height when the floor ray says the change is tiny
 		getgenv().SnapGroundY = function(label, instance, targetPos, hitPart)
 			if not instance or not instance.Parent then
 				return targetPos
@@ -2127,7 +1071,7 @@ do
 		end
 
 		do
-			-- logs (rate limited) that the tween is climbing over an obstacle
+
 			local function logTweenClimb(label, obstacle, isBarrier, fromY, toY)
 				if getgenv().TweenClimbLog == false then
 					return
@@ -2160,7 +1104,6 @@ do
 			getgenv().LogTweenClimb = logTweenClimb
 		end
 
-		-- turns facing-mouse on/off through the skill remote (never on while a breath block is held)
 		getgenv().ToggleFaceMouse = function(enabled)
 			if enabled and getgenv().BreathBlocking then
 				enabled = false
@@ -2180,10 +1123,6 @@ do
 		getgenv().ChaseGyroD = getgenv().ChaseGyroD or 1000
 		getgenv().ChaseKillSpin = getgenv().ChaseKillSpin ~= false
 
-		-- --------------------------------------------------------------------
-		-- 3.6 Big Mom / skill remote, water walking, noclip
-		-- --------------------------------------------------------------------
-
 		local skillRemote, isCharacterDowned, setNoclip
 
 		do
@@ -2198,7 +1137,6 @@ do
 			getgenv().DodgeRise = getgenv().DodgeRise or 700
 			getgenv().DodgeGroundRay = getgenv().DodgeGroundRay or 6000
 
-			-- remembers the last tween request so it can be fired again; counts repeats of the same kind
 			getgenv().RecordTweenRequest = function(kind, cfg)
 				local lastTweenRequest = getgenv().LastTweenRequest
 				local retries = lastTweenRequest
@@ -2242,7 +1180,6 @@ do
 
 			getgenv().WaterLevelY = getgenv().WaterLevelY or getgenv().WaterSurfaceCFrame.Position.Y
 
-			-- follows a list of child names from an instance; nil when one is missing
 			getgenv().resolvePath = function(instance, path)
 				path = path or {}
 
@@ -2257,7 +1194,6 @@ do
 				return instance
 			end
 
-			-- the ocean folder from OceanPath / OceanFallbackPaths, or nil
 			getgenv().findOceanFolder = function()
 				local path = getgenv().resolvePath(Workspace, getgenv().OceanPath)
 
@@ -2343,7 +1279,6 @@ do
 							instances = {}
 							oceanTopY = nil
 
-							-- adds an ocean part to the list the water walker keeps above
 							noteOceanPart = function(instance)
 								if not instance:IsA("BasePart") then
 									return
@@ -2409,7 +1344,6 @@ do
 						instances = {}
 						oceanTopY = nil
 
-						-- adds an ocean part to the list the water walker keeps above
 						noteOceanPart = function(instance)
 							if not instance:IsA("BasePart") then
 								return
@@ -2466,8 +1400,6 @@ do
 				return getgenv().ForceNoClipReal == true or getgenv().Noclip == true
 			end
 
-			-- keeps a part from sinking below the water surface while walking on water; true when it held it
-			-- up
 			getgenv().holdAboveWater = function(part, limitY)
 				local waterPlaneHold = getgenv().WaterPlaneHold
 
@@ -2558,7 +1490,6 @@ do
 			local connection = nil
 			local parts = {}
 
-			-- puts back the CanCollide values noclip changed
 			local function restoreCollisions()
 				for k, part in pairs(parts) do
 					if part and k and k.Parent then
@@ -2571,7 +1502,6 @@ do
 				parts = {}
 			end
 
-			-- true when noclip should pause for this character (dead, seated, ragdolled, ...)
 			local function noclipSuspended(instance)
 				local humanoid = instance and instance:FindFirstChildOfClass("Humanoid")
 
@@ -2608,7 +1538,6 @@ do
 
 			getgenv().noclipSuspended = noclipSuspended
 
-			-- true when the character is stunned, ragdolled or knocked down
 			isCharacterDowned = function(instance)
 				instance = instance or localPlayer.Character
 
@@ -2680,7 +1609,6 @@ do
 			task.spawn(function()
 				local walkSpeed = 16
 
-				-- true when stuns must be left alone (AutoRemoveStun off or AllowStun on)
 				local function stunRemovalSuppressed()
 					if getgenv().AutoRemoveStun == false then
 						return true
@@ -2695,7 +1623,6 @@ do
 
 				getgenv().stunRemovalSuppressed = stunRemovalSuppressed
 
-				-- removes a Stun child as soon as it is added to the character
 				local function onChildAdded(child)
 					if not child or child.Name ~= "Stun" then
 						return
@@ -2714,7 +1641,6 @@ do
 					end)
 				end
 
-				-- watches a character so new Stun children get removed
 				local function watchStunChildren(instance)
 					if not instance then
 						return
@@ -2789,7 +1715,6 @@ do
 				end
 			end)
 
-			-- turns noclip on or off for the local character
 			setNoclip = function(enabled)
 				if enabled then
 					if connection then
@@ -2845,10 +1770,6 @@ do
 			getgenv().BarriersBlockSpots = getgenv().BarriersBlockSpots ~= false
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.7 Big Mom / chase landing, walls and lure spots
-		-- --------------------------------------------------------------------
-
 		local function spotBlocked(point, filterDescendantsInstances, ignoreCharacters)
 			if not point then
 				return false
@@ -2893,7 +1814,6 @@ do
 			return blocked
 		end
 
-		-- raises a point until it is no longer inside something (at most maxRise studs)
 		local function getVector(vector, ignoreList, maxRise, ignoreCharacters)
 			if not vector then
 				return vector
@@ -2925,7 +1845,6 @@ do
 		getgenv().ChaseStuckLog = getgenv().ChaseStuckLog ~= false
 		getgenv().ChaseStuckFixes = getgenv().ChaseStuckFixes or 0
 
-		-- a safe landing point under floorPos when it is lower than where we are, and the drop
 		getgenv().chaseLandingBelow = function(floorPos, fromPos, ignoreList, ignoreCharacters)
 			if getgenv().ChaseLandLower == false then
 				return nil
@@ -2957,8 +1876,6 @@ do
 		getgenv().ArrowPushback = getgenv().ArrowPushback or 30
 		local arrowCache = { at = 0, vec = Vector3.zero }
 
-		-- broken in the dump: the arrow positions are never read, so this is always a zero vector.
-		-- It still runs the boss-effect check on arrow/pillar effects (cached for ArrowScanRate seconds).
 		local function arrowAvoidanceFor(_position)
 			local now = tick()
 			local fresh = now - (arrowCache.at or 0) < (getgenv().ArrowScanRate or 0.1)
@@ -2991,7 +1908,6 @@ do
 
 		getgenv().WallMovesKaidoOnly = getgenv().WallMovesKaidoOnly ~= false
 
-		-- true when the wall checks apply to this NPC (Kaido only unless WallMovesKaidoOnly is off)
 		getgenv().wallMoveAllowed = function(npc)
 			if getgenv().WallMovesKaidoOnly == false then
 				return true
@@ -3015,7 +1931,6 @@ do
 		getgenv().ChaseWallLog = getgenv().ChaseWallLog ~= false
 		getgenv().ChaseWallLogRate = getgenv().ChaseWallLogRate or 2
 
-		-- true when the straight line from -> goal is clear enough to tween along
 		getgenv().chaseGoalClear = function(from, goal, ignoreList)
 			if not from or not goal then
 				return true
@@ -3066,7 +1981,6 @@ do
 		getgenv().ChaseWallRate = getgenv().ChaseWallRate or 0.15
 		getgenv().ChaseWallCache = getgenv().ChaseWallCache or {}
 
-		-- when the spot behind the boss is inside a wall, picks an open point around him instead
 		getgenv().PickOpenChaseGoal = function(boss, goal, ignoreList, instance)
 			if getgenv().ChaseWallGuard == false then
 				return goal
@@ -3221,8 +2135,6 @@ do
 		getgenv().LureLogRate = getgenv().LureLogRate or 3
 		getgenv().LureState = getgenv().LureState or {}
 
-		-- which sides around origin are blocked by walls, and the open directions (the dump lost the sort's
-		-- comparison, so they are in no set order)
 		getgenv().bossWallScan = function(origin, ignoreList)
 			local once = "max"
 			local samples = math.max(getgenv().LureSamples or 12, 4)
@@ -3263,12 +2175,10 @@ do
 				table.insert(directions, { dir = vector, open = magnitude })
 			end
 
-			-- the dump lost the comparison, so this sort leaves no meaningful order
 			table.sort(directions, function(a, b) end)
 			return blockedSides, directions
 		end
 
-		-- when the boss is backed into a wall, picks a spot out in the open to lure him to
 		getgenv().PickLureSpot = function(boss, _unused, ignoreList)
 			if getgenv().LureBossOut == false then
 				return nil
@@ -3405,10 +2315,6 @@ do
 		end
 
 		getgenv().FallRecoveryDrop = getgenv().FallRecoveryDrop or 60
-
-		-- --------------------------------------------------------------------
-		-- 3.8 Big Mom / background watchers
-		-- --------------------------------------------------------------------
 
 		task.spawn(function()
 			local cFrame = nil
@@ -3672,10 +2578,6 @@ do
 			end
 		end)
 
-		-- --------------------------------------------------------------------
-		-- 3.9 Big Mom / character and NPC lookup
-		-- --------------------------------------------------------------------
-
 		getCharacter = function()
 			local character = localPlayer.Character
 
@@ -3704,7 +2606,6 @@ do
 			getgenv().ForceFieldNames = getgenv().ForceFieldNames or { "DungeonVillageGarrisonForceField" }
 			local instances = setmetatable({}, { __mode = "k" })
 
-			-- true when a villager NPC is under a force field (memoised briefly)
 			local function hasVillagerForceField(instance)
 				if not instance or not instance.Parent then
 					return false
@@ -3754,7 +2655,6 @@ do
 
 			getgenv().hasVillagerForceField = hasVillagerForceField
 
-			-- true for NPCs the farm skips (ignored names, reinforcements unless allowed)
 			isIgnoredNPC = function(npc)
 				if not npc then
 					return true
@@ -3784,8 +2684,6 @@ do
 				return false
 			end
 
-			-- true for NPCs the target picker must leave alone (prisoner carrier, reinforcement operator,
-			-- ...)
 			local function isExcludedNPC(instance)
 				if not instance then
 					return false
@@ -3811,7 +2709,6 @@ do
 
 			local obj = setmetatable({}, { __mode = "k" })
 
-			-- true when the NPC is a quest giver (memoised for QuestMemoRate seconds)
 			local function isQuestNPC(instance)
 				if not instance or not instance.Parent then
 					return false
@@ -3853,7 +2750,6 @@ do
 				return isQuest
 			end
 
-			-- the root part of a model (HumanoidRootPart, else PrimaryPart), nil when missing
 			npcRoot = function(model)
 				if not model then
 					return nil
@@ -3875,7 +2771,6 @@ do
 			getgenv().npcRoot = npcRoot
 			getgenv().isIgnoredNPC = isIgnoredNPC
 
-			-- true for living NPCs the farm may target (not ignored, not excluded, not quest givers)
 			local function isAliveTarget(instance)
 				if not instance or not instance.Parent then
 					return false
@@ -3894,7 +2789,6 @@ do
 				return isQuestNPC(instance)
 			end
 
-			-- the list of mobs to pick from: a table, a function returning one, a folder, or workspace.NPCs
 			local function mobList(instance)
 				if not instance then
 					return npcFolder and npcFolder:GetChildren() or {}
@@ -3921,8 +2815,6 @@ do
 				return {}
 			end
 
-			-- the closest living mob to `from` (a position or a part) that the farm may target; the prisoner
-			-- carrier wins
 			nearestMob = function(from, container)
 				local instances = mobList(container)
 				local fromVector = typeof(from) == "Vector3" and from
@@ -4006,10 +2898,6 @@ do
 
 		getgenv().IsBlocking = false
 
-		-- --------------------------------------------------------------------
-		-- 3.10 Big Mom / blocking
-		-- --------------------------------------------------------------------
-
 		local function isDefending()
 			if getgenv().BreathBlocking then
 				return true
@@ -4052,7 +2940,6 @@ do
 			getgenv().BlockTypeTry = nil
 		end
 
-		-- the block type to send: the pinned one, the one being tried, else from the weapon type
 		getgenv().blockWeaponType = function()
 			local blockWeaponType = getgenv().BlockWeaponType
 
@@ -4073,7 +2960,6 @@ do
 			return "Melee"
 		end
 
-		-- the next block type to try from BlockTypeCandidates, after the current one
 		getgenv().nextBlockType = function()
 			local blockTypeCandidates = getgenv().BlockTypeCandidates or {}
 
@@ -4096,7 +2982,6 @@ do
 			return blockTypeCandidate
 		end
 
-		-- our character model (Character, else the one in workspace.PlayerCharacters)
 		getgenv().myCharacter = function()
 			local character = localPlayer.Character
 
@@ -4117,7 +3002,6 @@ do
 			return nil
 		end
 
-		-- true when the server shows the character as blocking (Blocking/Block child or attribute)
 		getgenv().playerBlockingFlag = function()
 			local myCharacter = getgenv().myCharacter()
 
@@ -4150,7 +3034,6 @@ do
 			getgenv().BlockReturnTrust = getgenv().BlockReturnTrust or 0.5
 			getgenv().BlockConfirmedAt = getgenv().BlockConfirmedAt or 0
 
-			-- true when the block remote's return value proves the block registered
 			getgenv().blockReturnConfirms = function(response)
 				if getgenv().BlockTrustReturn == false then
 					return false
@@ -4167,7 +3050,6 @@ do
 				return false
 			end
 
-			-- true (with how) when the server shows our block
 			getgenv().blockConfirmed = function()
 				local ok, result = pcall(getgenv().playerBlockingFlag)
 
@@ -4182,7 +3064,6 @@ do
 				return false
 			end
 
-			-- sends the block remote (once, unless forced) and learns which block type the server accepts
 			local function doBlock(force)
 				if getgenv().BreathBlocking then
 					getgenv().ToggleFaceMouse(false)
@@ -4250,7 +3131,6 @@ do
 				end
 			end
 
-			-- sends the unblock remote (once, unless forced); returns whether the call went through
 			local function doUnblock(force)
 				if not force and not getgenv().IsBlocking then
 					return
@@ -4282,7 +3162,6 @@ do
 			getgenv().BlockOrphanLog = getgenv().BlockOrphanLog ~= false
 			getgenv().BlockOrphanFixes = getgenv().BlockOrphanFixes or 0
 
-			-- true (with who wants it) when something wants us to keep blocking
 			getgenv().blockWanted = function()
 				if getgenv().BreathBlocking == true then
 					return true, "the breath watcher"
@@ -4305,8 +3184,6 @@ do
 			getgenv().WaitUnblockSince = nil
 			getgenv().WaitUnblocks = getgenv().WaitUnblocks or 0
 
-			-- true (with the reason) while the server still holds our block; gives up after a while so we can
-			-- move
 			getgenv().blockStillHeld = function()
 				if getgenv().WaitForUnblock == false then
 					getgenv().WaitUnblockSince = nil
@@ -4424,7 +3301,6 @@ do
 		getgenv().BlockEverTook = getgenv().BlockEverTook or false
 		getgenv().BlockDeadLogged = getgenv().BlockDeadLogged or false
 
-		-- true when many blocks were sent and the server never flagged one: blocking is treated as broken
 		getgenv().blockIsDead = function()
 			if getgenv().BlockDeadCheck == false then
 				return false
@@ -4469,7 +3345,6 @@ do
 
 		getgenv().BreathFreezeHits = getgenv().BreathFreezeHits or 0
 
-		-- true when a block is being held and a dodge teleport should be suppressed to keep it
 		getgenv().breathFreezeNow = function(reason)
 			if getgenv().BreathFreeze == false then
 				return false
@@ -4503,10 +3378,6 @@ do
 
 			return true
 		end
-
-		-- --------------------------------------------------------------------
-		-- 3.11 Big Mom / stopping tweens, respawn handling
-		-- --------------------------------------------------------------------
 
 		stopTween = function()
 			if stopAttach then
@@ -4628,10 +3499,6 @@ do
 		getgenv().YUpFailOpen = getgenv().YUpFailOpen or 1.5
 		getgenv().YUpBlockedSince = nil
 
-		-- --------------------------------------------------------------------
-		-- 3.12 Big Mom / Y-axis bypass and face-mouse
-		-- --------------------------------------------------------------------
-
 		getgenv().yBypassValue = function()
 			local character = localPlayer and localPlayer.Character
 
@@ -4652,8 +3519,6 @@ do
 			return attribute
 		end
 
-		-- seconds since facing-mouse was last turned on (from the character attribute), nil without a
-		-- character
 		getgenv().faceMouseAge = function()
 			local character = localPlayer and localPlayer.Character
 
@@ -4686,7 +3551,6 @@ do
 
 		getgenv().FacingMouseAttr = getgenv().FacingMouseAttr or "facingMouse"
 
-		-- true when facing-mouse is on (from the character attribute)
 		getgenv().faceMouseOn = function()
 			local character = localPlayer and localPlayer.Character
 
@@ -4713,7 +3577,6 @@ do
 
 		getgenv().FaceMouseClearRate = getgenv().FaceMouseClearRate or 0.25
 
-		-- turns facing-mouse off, at most every FaceMouseClearRate seconds; true when it sent it
 		getgenv().clearFaceMouse = function()
 			local now = tick()
 
@@ -4736,8 +3599,6 @@ do
 		getgenv().FaceMouseOffLog = getgenv().FaceMouseOffLog ~= false
 		getgenv().FaceMouseDrops = getgenv().FaceMouseDrops or 0
 
-		-- before blocking, waits briefly for facing-mouse to go off (the dump never turns it off itself);
-		-- returns whether it is off and the wait
 		getgenv().dropFaceMouseNow = function(reason)
 			if getgenv().DropFaceMouseBeforeBlock == false then
 				return false, 0
@@ -4780,7 +3641,6 @@ do
 			return faceMouseOff, elapsed
 		end
 
-		-- asks for facing-mouse (when YUpAutoFace is on), at most once in a while
 		getgenv().requestFaceMouse = function()
 			if getgenv().YUpAutoFace ~= true then
 				return
@@ -4799,8 +3659,6 @@ do
 			end)
 		end
 
-		-- false (with the reason) when going up would be refused because facing-mouse is on without a speed
-		-- bypass
 		getgenv().yUpAllowed = function()
 			if getgenv().YUpCheck == false then
 				return true
@@ -4823,7 +3681,6 @@ do
 			return true
 		end
 
-		-- logs and returns a one-line report on the Y-axis gate (bypass value, facing-mouse age, up allowed)
 		getgenv().YAxisInfo = function()
 			local bypass = getgenv().yBypassValue()
 			local faceMouseAge = getgenv().faceMouseAge()
@@ -4850,8 +3707,6 @@ do
 			return report
 		end
 
-		-- holds a tween target at the current height when the server would refuse the climb; lets it through
-		-- after YUpFailOpen
 		getgenv().clampYUp = function(instance, targetPos, label)
 			if getgenv().YUpCheck == false then
 				return targetPos
@@ -4968,10 +3823,6 @@ do
 
 		getgenv().AimMaxPitch = getgenv().AimMaxPitch or 80
 
-		-- --------------------------------------------------------------------
-		-- 3.13 Big Mom / aiming
-		-- --------------------------------------------------------------------
-
 		getgenv().lookDownAimCFrame = function(from, target, cframe)
 			if not (from and target) then
 				if not cframe then
@@ -5028,7 +3879,6 @@ do
 			return CFrame.new(from, target)
 		end
 
-		-- a CFrame at `from` looking at `target`, kept upright or looking down depending on the aim settings
 		getgenv().aimAtCFrame = function(from, target, cframe)
 			if not from or not target then
 				return cframe or CFrame.new(from or Vector3.zero)
@@ -5098,7 +3948,7 @@ do
 		end
 
 		do
-			-- aim used while chasing: flat (yaw only) when ChaseFlatAim is on, else aimAtCFrame
+
 			local function chaseAimCFrame(from, target, current)
 				if not from or not target then
 					if not current then
@@ -5125,10 +3975,6 @@ do
 
 			getgenv().chaseAimCFrame = chaseAimCFrame
 		end
-
-		-- --------------------------------------------------------------------
-		-- 3.14 Big Mom / M1 back-and-forth shuffle
-		-- --------------------------------------------------------------------
 
 		getgenv().M1Shuffle = getgenv().M1Shuffle ~= false
 
@@ -5179,7 +4025,6 @@ do
 
 		getgenv().M1ShuffleState = getgenv().M1ShuffleState or { phase = 1, at = 0 }
 
-		-- which boss the back-and-forth applies to: "her" (Big Mom), "him" (Katakuri), "juice", or nil
 		getgenv().m1ShuffleWho = function(instance)
 			if getgenv().M1Shuffle == false then
 				return nil
@@ -5204,7 +4049,6 @@ do
 			return nil
 		end
 
-		-- offset that swings the attack position in and out through the boss every shuffle period
 		getgenv().m1ShuffleOffset = function(model)
 			if getgenv().M1Shuffle == false then
 				return Vector3.zero
@@ -5279,7 +4123,6 @@ do
 			return dir * (m1ShuffleStuds * (m1ShuffleState.phase or 1))
 		end
 
-		-- logs and returns a report on the M1 back-and-forth state
 		getgenv().M1ShuffleInfo = function()
 			local bigMom = getgenv().findBigMom and getgenv().findBigMom() or select(1, getgenv().mochiEmperor())
 
@@ -5317,10 +4160,6 @@ do
 		getgenv().ClimbWallGap = getgenv().ClimbWallGap or 3
 		getgenv().ClimbIndoorLog = getgenv().ClimbIndoorLog ~= false
 		getgenv().ClimbIndoorHits = getgenv().ClimbIndoorHits or 0
-
-		-- --------------------------------------------------------------------
-		-- 3.15 Big Mom / climbing
-		-- --------------------------------------------------------------------
 
 		getgenv().ceilingAbove = function(origin, ignoreList)
 			local raycastParams = RaycastParams.new()
@@ -5367,8 +4206,6 @@ do
 			return nil
 		end
 
-		-- where to land when a tween climbs a wall: on top of it, or nil when it reaches the ceiling
-		-- (indoors)
 		getgenv().climbLanding = function(root, hitPos, normal, wall, rayParams, ignoreList, label)
 			local wallTopY = wall.Position.Y + wall.Size.Y / 2
 			local vector = hitPos + -normal * 4
@@ -5434,10 +4271,6 @@ do
 			return landing
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.16 Big Mom / tweenToMob (broken in the dump)
-		-- --------------------------------------------------------------------
-
 		local function tweenToMob(cfg)
 			if tweenState.Enabled or getgenv().EvadingBoss or getgenv().LowHealthActive then
 				return
@@ -5446,9 +4279,6 @@ do
 			cfg = cfg or {}
 			getgenv().RecordTweenRequest("mob", cfg)
 			local container = cfg and cfg.Container or npcFolder or Workspace
-
-			-- the dump drops the default offset here: it builds Vector3.new(0, 14, 0)
-			-- when cfg.Offset is missing, then never uses it
 
 			if getgenv().TweenMobRaycast == false and getgenv().KeepTweenMobRaycastOff ~= true then
 				getgenv().TweenMobRaycast = nil
@@ -5529,7 +4359,6 @@ do
 			raycastParams.FilterDescendantsInstances = { character }
 			raycastParams.FilterType = Enum.RaycastFilterType.Exclude
 
-			-- ends this chase: disconnects the heartbeat, destroys the movers and gives control back
 			local function stopChase()
 				getgenv().BreathHolding = false
 
@@ -5565,7 +4394,6 @@ do
 				end
 			end
 
-			-- nothing to chase this frame: stand still, and give up after ChaseEmptyMax seconds
 			local function nothingToChase()
 				tweenState.AtGoal = false
 				kdTweenVel.Velocity = Vector3.zero
@@ -5586,10 +4414,6 @@ do
 				end
 			end
 
-			-- Broken in the dump: the code that pushes you toward the mob is gone, so this
-			-- never sets a non-zero velocity. The decompiler's version was three nested
-			-- state machines (about 1100 lines); two of them can only ever return, and what
-			-- is left is below, step for step. Two paths throw, as they did in the dump.
 			conn = game:GetService("RunService").Heartbeat:Connect(function(_dt)
 				if bmStale() or tweenState.Gen ~= gen then
 					if conn then
@@ -5630,7 +4454,6 @@ do
 
 				getgenv().holdAboveWater(humanoidRootPart)
 
-				-- leashPart doubles as a leftover value the Kaido check below compares against
 				local leashPart = cfg.LeashPart
 
 				if leashPart and leashPart.Parent and cfg.Leash then
@@ -5638,7 +4461,6 @@ do
 					return
 				end
 
-				-- target: whoever carries the prisoner, else the mob we were sent after
 				local target = nil
 				local carrier = getgenv().CurrentPrisonerCarrier
 
@@ -5670,7 +4492,7 @@ do
 				end
 
 				if not target then
-					-- no target: keep the last mob while it lives, otherwise pick the nearest one
+
 					local reference = cfg and (cfg.ReferencePart or cfg.ReferencePosition) or humanoidRootPart
 					local lastMobAlive = lastMob ~= nil and lastMob.Parent ~= nil
 
@@ -5686,10 +4508,10 @@ do
 						local retargetRate = getgenv().RetargetRate
 
 						if retargetRate then
-							error("attempt to call a number value") -- the dump calls a leftover key number here
+							error("attempt to call a number value")
 						end
 
-						error("attempt to compare nil < number") -- the dump compares a value it never set
+						error("attempt to compare nil < number")
 					end
 
 					leashPart = false
@@ -5705,15 +4527,11 @@ do
 				emptySince = nil
 
 				if getgenv().ChaseIgnoreDragon ~= leashPart and getgenv().isKaidoNPC then
-					getgenv().isKaidoNPC(target) -- the result is never used
+					getgenv().isKaidoNPC(target)
 				end
 			end)
 			tweenState.Conn = conn
 		end
-
-		-- --------------------------------------------------------------------
-		-- 3.17 Big Mom / combos and hit timing
-		-- --------------------------------------------------------------------
 
 		local combatRegister = ReplicatedStorage:WaitForChild("Events"):WaitForChild("CombatRegister")
 
@@ -5757,7 +4575,6 @@ do
 			end
 		end)
 
-		-- true when the NPC is jumping or falling
 		getgenv().isNPCAirborne = function(instance)
 			local hum = instance and instance.Parent and instance:FindFirstChildOfClass("Humanoid")
 
@@ -5820,10 +4637,6 @@ do
 		getgenv().MobCoverPad = getgenv().MobCoverPad or 4
 		getgenv().MobCoverMinReach = getgenv().MobCoverMinReach or 12
 
-		-- --------------------------------------------------------------------
-		-- 3.18 Big Mom / mob cover and chase offsets
-		-- --------------------------------------------------------------------
-
 		local getInstances
 
 		do
@@ -5842,7 +4655,6 @@ do
 				getgenv().MobCoverCache = setmetatable({}, { __mode = "k" })
 			end
 
-			-- true (with the cover's name) when something solid sits between us and the mob above it (cached)
 			getgenv().mobUnderCover = function(model, minReach)
 				if getgenv().MobCoverDrop == false then
 					return false
@@ -5968,7 +4780,6 @@ do
 
 			getgenv().MobChaseOffsetY = getgenv().MobChaseOffsetY or 10
 
-			-- a mob's chase offset with its height replaced by MobChaseOffsetY (bosses keep theirs)
 			getgenv().mobChaseOffset = function(npc, offset)
 				local mobChaseOffsetY = getgenv().MobChaseOffsetY
 
@@ -5987,7 +4798,6 @@ do
 				return Vector3.new(offset.X, mobChaseOffsetY, offset.Z)
 			end
 
-			-- the chase offset for Kaido and King (ground or air)
 			getgenv().bossChaseOffset = function(npc, offset)
 				if getgenv().isKaidoFight and getgenv().isKaidoFight(npc) then
 					return getgenv().KaidoGroundOffset or Vector3.new(0, 13, 0)
@@ -6010,8 +4820,6 @@ do
 			getgenv().BossLeadLog = getgenv().BossLeadLog == true
 			getgenv().BossLeadState = getgenv().BossLeadState or {}
 
-			-- offset that aims ahead of a walking boss instead of at him (Kaido only unless BossLeadKaidoOnly
-			-- is off)
 			getgenv().bossLeadOffset = function(boss)
 				local bossLeadStuds = getgenv().BossLeadStuds
 
@@ -6111,8 +4919,6 @@ do
 			getgenv().BigMomExtraReach = getgenv().BigMomExtraReach or 3
 			getgenv().BigMomExtraTargets = getgenv().BigMomExtraTargets or nil
 
-			-- root parts of living mobs within `distance` of us, Big Mom moved to the front (the dump lost the
-			-- sort's comparison, so the rest is in no set order)
 			getInstances = function(distance)
 				local instances = {}
 
@@ -6152,7 +4958,6 @@ do
 					end
 				end
 
-				-- the dump lost the comparison, so this sort leaves no meaningful order
 				table.sort(instances, function(a, b) end)
 
 				if bigMomRoot and getgenv().BigMomFocus ~= false then
@@ -6203,10 +5008,6 @@ do
 			getgenv().WorldEnderNames = getgenv().WorldEnderNames
 				or { "World Ender", "World Ender 2", "Hollow's World Ender" }
 
-			-- ----------------------------------------------------------------
-			-- 3.19 Big Mom / weapons
-			-- ----------------------------------------------------------------
-
 			getgenv().swordNames = function(force)
 				local swordNameCache = getgenv().SwordNameCache
 
@@ -6228,8 +5029,6 @@ do
 				return names
 			end
 
-			-- true when the tool matches the selected weapon type (sword list, World Ender names, PikaV2
-			-- rules)
 			getgenv().isWeaponTool = function(instance)
 				if not (instance and instance:IsA("Tool")) then
 					return false
@@ -6265,7 +5064,6 @@ do
 				return true
 			end
 
-			-- the selected weapon if it is in hand, else nil
 			getgenv().weaponInHand = function(forCharacter)
 				local character = forCharacter or localPlayer.Character
 
@@ -6282,7 +5080,6 @@ do
 				return nil
 			end
 
-			-- the selected weapon in the backpack, or nil
 			getgenv().weaponInBag = function()
 				local backpack = localPlayer:FindFirstChildOfClass("Backpack")
 
@@ -6311,8 +5108,6 @@ do
 				return nil
 			end
 
-			-- waits for the selected weapon to be in hand (the dump never equips it itself); returns whether one
-			-- is held and which
 			getgenv().equipWeapon = function(reason)
 				local character = localPlayer.Character
 				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -6416,7 +5211,6 @@ do
 				return false
 			end
 
-			-- equips the weapon at most every WeaponAskRate seconds; returns whether one is held
 			getgenv().askWeaponEquip = function(reason)
 				if getgenv().AutoEquipWeapon == false then
 					return false
@@ -6447,7 +5241,6 @@ do
 			getgenv().AutoStoreExtraNames = getgenv().AutoStoreExtraNames
 				or { "Dragon", "Soul", "Bari", "Spin", "Tori" }
 
-			-- puts away whatever tool is in hand
 			getgenv().UnequipTool = function()
 				local character = getCharacter()
 				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -6465,10 +5258,6 @@ do
 			getgenv().FruitNameRescan = getgenv().FruitNameRescan or 30
 			getgenv().FruitNameCache = getgenv().FruitNameCache or {}
 
-			-- ----------------------------------------------------------------
-			-- 3.20 Big Mom / fruits and auto store
-			-- ----------------------------------------------------------------
-
 			getgenv().fruitFrontName = function(fullName)
 				local text = tostring(fullName or "")
 				local front = string.gsub(string.gsub(string.match(text, "^([^-]+)") or text, "^%s+", ""), "%s+$", "")
@@ -6480,7 +5269,6 @@ do
 				return front
 			end
 
-			-- devil fruit names read from the game's SkillCallbacks (cached for FruitNameRescan seconds)
 			getgenv().listFruitNames = function(force)
 				local fruitNameCache = getgenv().FruitNameCache
 				local now = tick()
@@ -6533,7 +5321,6 @@ do
 
 			getgenv().FruitNameSetCache = getgenv().FruitNameSetCache or {}
 
-			-- set of fruit tool names (full and front half) used to recognise fruits in the bag (cached)
 			getgenv().fruitNameSet = function()
 				local fruitNameSetCache = getgenv().FruitNameSetCache
 				local now = tick()
@@ -6602,7 +5389,6 @@ do
 				return (getgenv().FruitStoreFails[tool] or 0) >= (getgenv().FruitStoreFailMax or 5)
 			end
 
-			-- counts a failed store for this fruit and logs; after FruitStoreFailMax tries it is left alone
 			getgenv().noteFruitStoreFail = function(tool)
 				if not tool then
 					return 0
@@ -6634,7 +5420,6 @@ do
 				return fruitStoreFail
 			end
 
-			-- the first fruit tool in the bag or hand that is not given up on, and its fruit name
 			getgenv().findFruitTool = function()
 				local character = getCharacter()
 				local backpack = localPlayer:FindFirstChildOfClass("Backpack")
@@ -6669,7 +5454,6 @@ do
 				return nil
 			end
 
-			-- stores one fruit from the bag through the FruitStorage remote; true when something was stored
 			getgenv().AutoStore = function()
 				local character = getCharacter()
 
@@ -6835,17 +5619,12 @@ do
 				return bigMom:FindFirstChild("Blocking") ~= nil
 			end
 
-		-- --------------------------------------------------------------------
-		-- 3.21 Big Mom / swinging (M1 loop)
-		-- --------------------------------------------------------------------
-
 		do
 			local function selfBlocking()
 				local character = getCharacter()
 				return (character and character:FindFirstChild("Blocking")) ~= nil
 			end
 
-			-- true when this swing should be skipped (farm off, no character, defending, stunned, ...)
 			local function shouldSkipSwing()
 				if not getgenv().EnableBigMom then
 					return true
@@ -6896,7 +5675,6 @@ do
 			getgenv().BlockAnimIds["13243427337"] = "Mochi fruit Block"
 			local obj = setmetatable({}, { __mode = "k" })
 
-			-- true (with how it was seen) when the target is blocking: flag, attribute or block animation
 			getgenv().targetBlocking = function(instance)
 				if not (instance and instance.Parent) then
 					return false
@@ -6945,8 +5723,6 @@ do
 				return false
 			end
 
-			-- while the target blocks, holds the swing until it drops the block (the dump never sends the fake
-			-- m1); true while holding
 			local function swingAt(instance, weaponKind, index, animation)
 				if getgenv().FeintOnBlock == false then
 					return false
@@ -7236,12 +6012,8 @@ do
 		getgenv().TweenLandings = getgenv().TweenLandings or 0
 		getgenv().TweenLandHolding = false
 
-		-- --------------------------------------------------------------------
-		-- 3.22 Big Mom / landing after a tween
-		-- --------------------------------------------------------------------
-
 		do
-			-- how high the root sits above the floor for this rig (R6 or HipHeight based)
+
 			local function standHeight()
 				local y = (startRoot and startRoot.Size.Y or 2) / 2
 
@@ -7264,7 +6036,6 @@ do
 				return 3
 			end
 
-			-- Y of the floor under a position, and the part hit
 			local function floorBelow(position)
 				local raycastParams = RaycastParams.new()
 				raycastParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -7288,8 +6059,6 @@ do
 				return nil
 			end
 
-			-- after a tween, puts the character down on the floor under it; returns whether it moved and
-			-- where
 			getgenv().landAfterTween = function(position, label)
 				local root = startRoot
 
@@ -7386,10 +6155,6 @@ do
 				return true, vector
 			end
 		end
-
-		-- --------------------------------------------------------------------
-		-- 3.23 Big Mom / tweenToCFrame and safe walking
-		-- --------------------------------------------------------------------
 
 		local function tweenToCFrame(cfg)
 			if getgenv().EvadingBoss or getgenv().LowHealthAnchored then
@@ -7525,9 +6290,6 @@ do
 
 				getgenv().holdAboveWater(startRoot)
 
-				-- broken in the dump: the code that actually moves you is gone. What is left
-				-- refreshes the root part and humanoid, then reads Character.Character on the
-				-- next pass, which throws (or spins forever when the root part is missing)
 				local character = localPlayer
 
 				repeat
@@ -7562,8 +6324,6 @@ do
 			end)
 		end
 
-		-- walks to cfg.CFrame with tweenToCFrame, retrying up to `tries` times; returns whether it got within
-		-- reachDist
 		getgenv().TweenToCFrameSafe = function(cfg, reachDist, tries)
 			cfg = cfg or {}
 			local cframe = cfg.CFrame
@@ -7576,7 +6336,6 @@ do
 			tries = tries or 3
 			local offset = cfg.Offset or Vector3.zero
 
-			-- distance from us to the tween goal (math.huge without a root)
 			local function distToGoal()
 				local root = startRoot
 					or localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
@@ -7643,7 +6402,6 @@ do
 		getgenv().PromptWalkTime = getgenv().PromptWalkTime or 15
 		getgenv().PromptWalkLog = getgenv().PromptWalkLog ~= false
 
-		-- goes to a prompt: teleports when within snapMax studs, otherwise walks there (never teleports far)
 		getgenv().WalkOrSnapTo = function(cFrame, label, snapMax)
 			if not cFrame then
 				return false, math.huge
@@ -7651,7 +6409,6 @@ do
 
 			local promptSnapMax = snapMax or getgenv().PromptSnapMax or 5
 
-			-- our root part (the one from the start, else the current character's)
 			local function getRoot()
 				local root = startRoot
 				local rootParent = startRoot
@@ -7678,7 +6435,6 @@ do
 				return math.huge
 			end
 
-			-- teleports straight onto the prompt when it is close enough; true when it did
 			local function snapTo()
 				local root = getRoot()
 
@@ -7748,10 +6504,6 @@ do
 
 			return false, remaining
 		end
-
-		-- --------------------------------------------------------------------
-		-- 3.24 Big Mom / tween watchdog
-		-- --------------------------------------------------------------------
 
 		do
 			local watchdogSettings = getgenv().TweenWatchdog
@@ -7880,7 +6632,6 @@ do
 				getgenv().subStatus = string.format("Re-tweening (try %d)", lastTweenRequest.Retries)
 				pcall(stopTween)
 
-				-- gives movement back to the humanoid after following a mob
 				restoreHumanoid = function()
 					local humanoid = character:FindFirstChildOfClass("Humanoid")
 
@@ -7919,14 +6670,9 @@ do
 			end
 		end)
 
-		-- --------------------------------------------------------------------
-		-- 3.25 Big Mom / attaching to a target
-		-- --------------------------------------------------------------------
-
 		local attachState = { Enabled = false, Target = nil, Conn = nil, Gyro = nil, Vel = nil }
 		getgenv().AttachState = attachState
 
-		-- stops following the attached mob and removes the movers
 		stopAttach = function()
 			attachState.Enabled = false
 			attachState.Target = nil
@@ -7963,7 +6709,7 @@ do
 		end
 
 		do
-			-- follows a mob every frame at an offset (behind/above it), facing it, until stopAttach
+
 			local function attachToMob(target, cfg)
 				cfg = cfg or {}
 				local offset = cfg.Offset or Vector3.new(0, 14, 0)
@@ -8090,7 +6836,6 @@ do
 				return true
 			end
 
-			-- attachToMob with a small default offset, after checking the model has a root part
 			local function tweenAttachToMob(model, cfg)
 				cfg = cfg or {}
 				local offset = cfg.Offset or Vector3.new(0, 0, 1)
@@ -8129,7 +6874,6 @@ do
 				return attachToMob(model, cfg)
 			end
 
-			-- attaches to the closest mob in a container
 			local function tweenAttachToClosest(container, cfg)
 				local character = getCharacter()
 				local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -8181,12 +6925,8 @@ do
 		getgenv().ScriptMoverNames.BM_DodgeGyro = true
 		getgenv().ScriptMoverNames.BM_ReactVel = true
 
-		-- --------------------------------------------------------------------
-		-- 3.26 Big Mom / upright aim and NPC classification
-		-- --------------------------------------------------------------------
-
 		getgenv().uprightAimCFrame = function(from, target, cframe)
-			-- broken in the dump: the lookAt call never runs, so this is always nil
+
 			local function uprightFrom(_direction)
 				return nil
 			end
@@ -8248,7 +6988,6 @@ do
 				local gyroCharacter = nil
 				local platformStand = nil
 
-				-- forgets the aim gyro (the dump never destroys it) and gives rotation back to the humanoid
 				local function releaseGyro()
 					if bodyGyro then
 						bodyGyro = nil
@@ -8392,8 +7131,6 @@ do
 
 			getgenv().AimHoldGyros = aimHoldGyros
 
-			-- true (with why) when something else owns the aim right now: a dodge, a heal, a gyro, replay,
-			-- ...
 			getgenv().aimHoldOwned = function(instance)
 				if not instance or not instance.Parent then
 					return true, "no character"
@@ -8606,7 +7343,7 @@ do
 		getgenv().MoverSweepIdle = getgenv().MoverSweepIdle or 1.5
 
 		task.spawn(function()
-			-- true while a tween, an attach or an escort is moving the character
+
 			local function movementBusy()
 				if tweenState.Enabled then
 					return true
@@ -8641,7 +7378,6 @@ do
 				return false
 			end
 
-			-- rebuilt by hand, the original loop body was lost
 			while true do
 				task.wait(getgenv().MoverSweepIdle or 1.5)
 
@@ -8656,7 +7392,6 @@ do
 			end
 		end)
 
-		-- true when an NPC shows it is blocking (child or attribute)
 		getgenv().isNPCBlocking = function(instance)
 			if not instance or not instance.Parent then
 				return false
@@ -8677,7 +7412,6 @@ do
 
 		getgenv().KingNPCNames = getgenv().KingNPCNames or { "King", "Dragon Emperor" }
 
-		-- true for Kaido (by the KaidoNPCNames list)
 		getgenv().isKaidoNPC = function(npc)
 			if not npc then
 				return false
@@ -8701,7 +7435,6 @@ do
 		getgenv().KaidoFormCheck = getgenv().KaidoFormCheck == true
 		getgenv().KaidoDodgeOffLogRate = getgenv().KaidoDodgeOffLogRate or 5
 
-		-- true during the Kaido fight (Kaido himself, or on his stage)
 		getgenv().isKaidoFight = function(npc)
 			if npc and getgenv().isKaidoNPC and getgenv().isKaidoNPC(npc) then
 				return true
@@ -8720,7 +7453,6 @@ do
 
 		getgenv().MoveFilterLog = getgenv().MoveFilterLog == true
 
-		-- true for boss NPCs (Kaido, the King, Big Mom, Katakuri, ...)
 		getgenv().isBossNPC = function(instance)
 			if not instance or not instance.Parent then
 				return false
@@ -8771,10 +7503,6 @@ do
 
 		getgenv().BigMomAnimNames = getgenv().BigMomAnimNames or {}
 
-		-- --------------------------------------------------------------------
-		-- 3.27 Big Mom / animation tracking
-		-- --------------------------------------------------------------------
-
 		getgenv().noteBigMomAnim = function(track)
 			if getgenv().BigMomAnimWatch == false then
 				return
@@ -8818,8 +7546,6 @@ do
 			end
 		end
 
-		-- credits damage taken to Big Mom animations that played just before it; returns how many were
-		-- credited
 		getgenv().noteBigMomHit = function(damage)
 			local now = tick()
 			local bigMomAnimWindow = getgenv().BigMomAnimWindow or 2.5
@@ -8952,7 +7678,6 @@ do
 			end
 		end)
 
-		-- logs and returns a table of Big Mom animations with plays, hits and damage
 		getgenv().BigMomMoves = function()
 			local rows = {}
 			local iterFn, iterState, iterStart = pairs(getgenv().BigMomAnimPlays or {})
@@ -9001,8 +7726,6 @@ do
 			getgenv().BigMomAttackAnims = attackAnims
 		end
 
-		-- the Big Mom attack animation that started most recently (within BigMomAttackFresh), and how long
-		-- ago
 		getgenv().bigMomAttackNow = function()
 			local bigMomAttackFresh = getgenv().BigMomAttackFresh or 1.5
 			local now = tick()
@@ -9040,7 +7763,6 @@ do
 
 		getgenv().AnimSaidAt = getgenv().AnimSaidAt or {}
 
-		-- true for idle/walk style animations (listed, or played very often without hurting us)
 		getgenv().isAmbientAnim = function(animId)
 			local digits = getgenv().animDigits(animId)
 
@@ -9194,7 +7916,6 @@ do
 			end
 		end
 
-		-- plays, hits and damage recorded for an animation id
 		getgenv().animStats = function(animId)
 			local bigMomAnimPlays = getgenv().BigMomAnimPlays or {}
 			local plays = 0
@@ -9219,7 +7940,6 @@ do
 			return plays, hits, damage
 		end
 
-		-- true (with the reaction kind) when the animation is in one of the react lists
 		getgenv().inReactList = function(animId)
 			local digits = getgenv().animDigits(animId)
 
@@ -9257,7 +7977,6 @@ do
 		getgenv().ReactCandidateDmg = getgenv().ReactCandidateDmg or 40
 		getgenv().ReactCandidates = getgenv().ReactCandidates or {}
 
-		-- records an animation Big Mom played; mutes ambient ones and logs unlisted ones as candidates
 		getgenv().spyBigMomAnim = function(track)
 			if getgenv().AnimSpy == false then
 				return false
@@ -9392,7 +8111,6 @@ do
 			return true
 		end
 
-		-- report of damaging animations that have no reaction set up
 		getgenv().ReactMissing = function()
 			local rows = {}
 			local bigMomAnimPlays = getgenv().BigMomAnimPlays or {}
@@ -9415,7 +8133,6 @@ do
 				end
 			end
 
-			-- the dump lost the comparison, so this sort leaves no meaningful order
 			table.sort(rows, function(a, b) end)
 			local lines = { string.format("[React] %d damaging animation(s) with no reaction:", #rows) }
 
@@ -9435,7 +8152,6 @@ do
 			return report
 		end
 
-		-- report of muted animations (played often, never did damage)
 		getgenv().AnimSpyMutes = function()
 			local lines = { "[Spy] muted - these have played and never done damage:" }
 			local animMuted = getgenv().AnimMuted or {}
@@ -9545,10 +8261,6 @@ do
 		getgenv().ReactAwayEdge = getgenv().ReactAwayEdge or 10
 		getgenv().ReactAwaySpeed = getgenv().ReactAwaySpeed or 200
 
-		-- --------------------------------------------------------------------
-		-- 3.28 Big Mom / dodging: spots, barriers, rise and return
-		-- --------------------------------------------------------------------
-
 		getgenv().reactAwaySpot = function(instance, side)
 			local bigMom = getgenv().findBigMom and getgenv().findBigMom()
 			local bigMomPosition = bigMom and getgenv().bigMomPosition and getgenv().bigMomPosition(bigMom) or nil
@@ -9642,7 +8354,6 @@ do
 
 		getgenv().ReactSkipped = getgenv().ReactSkipped or 0
 
-		-- flat (XZ) distance from us to Big Mom, nil when either is missing
 		getgenv().flatToBoss = function()
 			local character = localPlayer.Character
 			local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -9660,7 +8371,6 @@ do
 			)).Magnitude
 		end
 
-		-- false when we stand farther than this move has ever reached, so the dodge can be skipped
 		getgenv().reactWorthIt = function(animId, label)
 			if getgenv().ReactRangeGate == false then
 				return true
@@ -9705,7 +8415,6 @@ do
 			return false
 		end
 
-		-- report of measured reach per move and how many dodges the range gate skipped
 		getgenv().ReachReport = function()
 			local gateState = getgenv().ReactRangeGate == false and "OFF" or "on"
 
@@ -9725,7 +8434,6 @@ do
 				rows[#rows + 1] = { id = k, max = reach.max or 0, n = reach.n or 0 }
 			end
 
-			-- the dump lost the comparison, so this sort leaves no meaningful order
 			table.sort(rows, function(a, b) end)
 
 			for _, row in ipairs(rows) do
@@ -9772,7 +8480,6 @@ do
 
 		getgenv().BarrierSafeTeleport = getgenv().BarrierSafeTeleport ~= false
 
-		-- top and bottom Y of the barrier at a point, and the barrier part; nil when none
 		getgenv().barrierSpanAt = function(point, filterDescendantsInstances)
 			if not point then
 				return nil
@@ -9816,7 +8523,6 @@ do
 			return topY, bottomY, barrier
 		end
 
-		-- the barrier we would be inside at x, y, z (top, bottom, part), nil when none
 		local function barrierInsideAt(x, y, z)
 			if not getgenv().barrierSpanAt then
 				return nil
@@ -9837,8 +8543,6 @@ do
 
 		getgenv().barrierInsideAt = barrierInsideAt
 
-		-- moves a teleport height out of an anti-cheat barrier (above or below it); returns the Y and whether
-		-- it changed
 		getgenv().barrierSafeY = function(x, wantY, z, label)
 			if getgenv().BarrierSafeTeleport == false then
 				return wantY
@@ -9883,7 +8587,6 @@ do
 				safeY = stillTop + barrierClearPad or stillBottom - barrierClearPad
 			end
 
-			-- logs (rate limited) that a teleport height was moved out of a barrier
 			local function logSafe(targetY)
 				if not getgenv().BMLog then
 					return
@@ -9943,7 +8646,7 @@ do
 		end
 
 		do
-			-- the height to dodge up to: rise above the floor, kept under the ceiling
+
 			local function bigMomDodgeY(origin, filterDescendantsInstances, rise)
 				if not origin then
 					return nil
@@ -10004,8 +8707,6 @@ do
 		getgenv().DodgeReturnFloorPad = getgenv().DodgeReturnFloorPad or 3
 		getgenv().DodgeSettleTime = getgenv().DodgeSettleTime or 0.1
 
-		-- where to come back down after a dodge (back at the spot, out of any barrier, optionally facing the
-		-- boss)
 		getgenv().dodgeReturnCFrame = function(instance, spot, rise)
 			if not instance or not instance.Parent or not spot then
 				return nil
@@ -10013,7 +8714,6 @@ do
 
 			local returnY = spot.Y + (rise or 0)
 
-			-- CFrame at a point, facing the boss when DodgeReturnFaceBoss is on
 			local function returnCF(x, y, z)
 				local vector = Vector3.new(x, y, z)
 
@@ -10078,7 +8778,6 @@ do
 
 		getgenv().ReactRefireTween = getgenv().ReactRefireTween ~= false
 
-		-- after a dodge, tweens back onto Katakuri; true when it started
 		getgenv().resumeMochiChase = function()
 			if bmStale() or not getgenv().EnableBigMom or getgenv().reactionOwnsUs() then
 				return false
@@ -10106,7 +8805,6 @@ do
 			return true
 		end
 
-		-- fires the last tween request again (after a reaction interrupted it); true when it did
 		getgenv().refireLastTween = function()
 			if getgenv().ReactRefireTween == false then
 				return false
@@ -10146,11 +8844,9 @@ do
 		getgenv().ReactDownRate = getgenv().ReactDownRate or 0.03
 		getgenv().ReactDescents = getgenv().ReactDescents or 0
 
-		-- glides back down onto the boss after a dodge instead of dropping straight in
 		getgenv().glideDownToBoss = function(instance, offset, label)
 			offset = offset or Vector3.new(0, 13, 0)
 
-			-- one step of gliding down onto the boss
 			local function glideStep()
 				local character = localPlayer.Character
 				local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -10261,7 +8957,7 @@ do
 		end
 
 		do
-			-- the boss we are reacting to (Big Mom or Katakuri) and its name
+
 			local function reactBoss()
 				local bigMom = getgenv().findBigMom and getgenv().findBigMom()
 
@@ -10283,7 +8979,6 @@ do
 
 		getgenv().ReactLog = getgenv().ReactLog ~= false
 
-		-- initBigMom stops here unless ApplyBigMomConfig ran first (it sets ReactRiseMigrated)
 		if not getgenv().ReactRiseMigrated then
 			return
 		end
@@ -10298,7 +8993,6 @@ do
 		getgenv().ReactHoldSlack = getgenv().ReactHoldSlack or 0.5
 		getgenv().HoldStepSpeed = getgenv().HoldStepSpeed or 200
 
-		-- pins a part at a spot for this frame (no-op while the firebreath hold owns movement)
 		getgenv().holdAtSpot = function(part, spot)
 			if not (part and part.Parent and spot) then
 				return false
@@ -10346,7 +9040,7 @@ do
 		end
 
 		do
-			-- how to react to an animation: "upblock", "dodge", "block" or nil, from the boss's lists
+
 			local function bigMomReaction(animId)
 				local digits = getgenv().animDigits(animId)
 
@@ -10423,7 +9117,7 @@ do
 		end
 
 		do
-			-- starts a reaction for an animation track (dodge or block) and holds it until the track stops
+
 			local function noteBigMomReact(track)
 				if getgenv().BigMomReact == false then
 					return false
@@ -10544,10 +9238,6 @@ do
 			getgenv().noteBigMomReact = noteBigMomReact
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.29 Big Mom / dodging: sounds and the reaction loop
-		-- --------------------------------------------------------------------
-
 		getgenv().noteBigMomSound = function(sound, label)
 			if getgenv().BigMomReact == false then
 				return false
@@ -10598,7 +9288,7 @@ do
 		getgenv().MochiBuzzcuts = getgenv().MochiBuzzcuts or 0
 
 		do
-			-- reacts to Katakuri's Supreme Mochi Buzzcut by going up for a while
+
 			local function noteMochiBuzzcut(label)
 				local off = getgenv().BigMomReact == false or bmStale() or not getgenv().EnableBigMom
 
@@ -10680,7 +9370,6 @@ do
 		task.spawn(function()
 			local obj = setmetatable({}, { __mode = "k" })
 
-			-- hooks a Buzzcut sound so its start triggers the reaction
 			local function onBuzzcutSound(instance)
 				if obj[instance] or instance.ClassName ~= "Sound" then
 					return
@@ -10731,7 +9420,6 @@ do
 		task.spawn(function()
 			local obj = setmetatable({}, { __mode = "k" })
 
-			-- hooks one of Big Mom's torch sounds so it triggers a block
 			local function onSound(instance)
 				if obj[instance] then
 					return
@@ -10803,7 +9491,6 @@ do
 			local reactBoss = nil
 			local bossPos = nil
 
-			-- forgets the reaction's mover (the dump never destroys it)
 			local function clearReactMovers()
 				if not bmReactVel then
 					return
@@ -10812,7 +9499,6 @@ do
 				bmReactVel = nil
 			end
 
-			-- ends a dodge: removes the movers, returns to the fight spot and resumes the chase
 			local function endReaction(label)
 				dodgeCF = nil
 				dodgeSpot = nil
@@ -10829,7 +9515,6 @@ do
 				reactBoss = nil
 				bossPos = nil
 
-				-- after a reaction, starts chasing again (Katakuri, else Big Mom)
 				local function resumeChase()
 					if bmStale() or not getgenv().EnableBigMom or getgenv().ReactLanding or getgenv().ReactUp then
 						return
@@ -10910,7 +9595,6 @@ do
 				end)
 			end
 
-			-- ends a pinned block's react state (the dump never sends the unblock here)
 			local function releaseBlock(label)
 				getgenv().ReactBlockPin = false
 
@@ -11274,7 +9958,6 @@ do
 			end
 		end)
 
-		-- report of the reaction lists and what is happening right now
 		getgenv().ReactInfo = function()
 			local reactState = getgenv().BigMomReact == false and "OFF" or "on"
 			local reactingText = getgenv().Reacting and getgenv().Reacting .. " - " .. tostring(getgenv().ReactingWhy)
@@ -11358,10 +10041,6 @@ do
 			getgenv().__wallMoveAllowedBase = getgenv().wallMoveAllowed
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.30 Big Mom / other players, effects, speed bypass
-		-- --------------------------------------------------------------------
-
 		getgenv().wallMoveAllowed = function(npc)
 			if npc and npc.Name then
 				local wallGuardOff = getgenv().WallGuardOff or {}
@@ -11401,7 +10080,6 @@ do
 
 		getgenv().PlayerSweepCache = getgenv().PlayerSweepCache or {}
 
-		-- characters of the other players (cached for PlayerSweepRate seconds)
 		getgenv().otherPlayerChars = function()
 			local playerSweepCache = getgenv().PlayerSweepCache
 			local now = tick()
@@ -11433,7 +10111,7 @@ do
 		getgenv().EffectOrigins = getgenv().EffectOrigins or setmetatable({}, { __mode = "k" })
 
 		do
-			-- where an effect was first seen (remembered), else its current position
+
 			getgenv().effectOrigin = function(instance)
 				if not instance or not instance.Parent then
 					return nil
@@ -11475,7 +10153,6 @@ do
 
 			getgenv().EffectOwnerKeys = ownerKeys
 
-			-- the model that owns an effect (owner tags, ancestors, player characters), or nil
 			getgenv().effectOwnerModel = function(instance)
 				if not instance then
 					return nil
@@ -11528,7 +10205,6 @@ do
 
 			getgenv().BossAlwaysKeywords = getgenv().BossAlwaysKeywords or { "Breath", "Hellfire" }
 
-			-- true for effects that always come from the boss (by name)
 			getgenv().effectAlwaysBoss = function(effect)
 				if not effect then
 					return false
@@ -11567,8 +10243,6 @@ do
 
 			getgenv().ClearEffectVerdicts = clearEffectVerdicts
 
-			-- true when an effect is the boss's: by owner, by name, or by where it spawned (remembered per
-			-- effect)
 			getgenv().effectFromBoss = function(instance)
 				if getgenv().BossOnlyMoves ~= true then
 					return true
@@ -11693,7 +10367,6 @@ do
 			getgenv().SpeedBypassLog = getgenv().SpeedBypassLog ~= false
 			getgenv().SpeedBypassLogRate = getgenv().SpeedBypassLogRate or 3
 
-			-- the character's SpeedBypass attribute, nil when not set
 			getgenv().readSpeedBypass = function()
 				local character = localPlayer and localPlayer.Character
 
@@ -11714,7 +10387,6 @@ do
 				return attribute
 			end
 
-			-- highest tween speed the speed bypass allows, and the bypass value; nil when not in use
 			getgenv().speedBypassCap = function()
 				if getgenv().UseSpeedBypass == false then
 					return nil
@@ -11771,10 +10443,6 @@ do
 
 		getgenv().CakeDialoguePath = getgenv().CakeDialoguePath or { "Main", "Character", "Textbox", "TextFrame" }
 
-		-- --------------------------------------------------------------------
-		-- 3.31 Big Mom / cake orders (dialogue)
-		-- --------------------------------------------------------------------
-
 		getgenv().cakeTextFrame = function()
 			local playerGui = localPlayer:FindFirstChild("PlayerGui")
 			local dialogueGui = playerGui and playerGui:FindFirstChild(getgenv().CakeDialogueGui or "WholeCakeDialogue")
@@ -11797,7 +10465,6 @@ do
 			return node, dialogueGui
 		end
 
-		-- true while the cake dialogue box is on screen
 		getgenv().dialogueOpen = function()
 			local instance, screenGui = getgenv().cakeTextFrame()
 
@@ -11824,7 +10491,6 @@ do
 
 		getgenv().ScrapeOnlyWhenShown = getgenv().ScrapeOnlyWhenShown ~= false
 
-		-- the text in the cake dialogue box (rows joined in reading order), and the rows
 		getgenv().readCakeDialogue = function()
 			local instance, screenGui = getgenv().cakeTextFrame()
 
@@ -11898,7 +10564,6 @@ do
 		getgenv().CakeSettleRate = getgenv().CakeSettleRate or 0.15
 		getgenv().CakeSettleTries = getgenv().CakeSettleTries or 25
 
-		-- reads the dialogue until the same text comes back twice in a row (it types out)
 		getgenv().readCakeDialogueSettled = function()
 			local count = 0
 			local cakeSettleTries = getgenv().CakeSettleTries or 25
@@ -11948,7 +10613,6 @@ do
 			return true
 		end
 
-		-- hooks the game's dialogue module so every line Big Mom says is stored in LastDialogue
 		getgenv().installDialogueHook = function()
 			local dialogueModulePath = getgenv().DialogueModulePath or {}
 			local node = ReplicatedStorage
@@ -12033,7 +10697,6 @@ do
 		getgenv().DialogueCloseName = getgenv().DialogueCloseName or "Close"
 		getgenv().DialoguesClosed = getgenv().DialoguesClosed or 0
 
-		-- closes the dialogue box after its line has been acted on; true when it closed
 		getgenv().closeDialogue = function(reason)
 			if getgenv().CloseDialogueOnDone == false then
 				return false
@@ -12084,7 +10747,6 @@ do
 
 		getgenv().DialogueMaxAge = getgenv().DialogueMaxAge or 120
 
-		-- what Big Mom is saying: the hooked line, else the text on screen; plus where it came from
 		getgenv().dialogueText = function()
 			local lastDialogue = getgenv().LastDialogue
 			local dialogueType = type(lastDialogue)
@@ -12120,7 +10782,6 @@ do
 			getgenv().CakeFlavoursFallback = flavours
 		end
 
-		-- the cake folders (one per room) from CakeRoomPath
 		getgenv().cakeFolders = function()
 			local cakeRoomPath = getgenv().CakeRoomPath or {}
 			local service = Workspace
@@ -12146,7 +10807,6 @@ do
 			return set
 		end
 
-		-- every cake flavour name found in the rooms, longest first (falls back to the saved list)
 		getgenv().listCakeFlavours = function()
 			local seen = {}
 			local flavours = {}
@@ -12186,7 +10846,6 @@ do
 			return flavours
 		end
 
-		-- the cake flavour the dialogue asks for (longest name found in the line), and the line
 		getgenv().wantedCake = function(text)
 			local dialogue = text or getgenv().dialogueText()
 
@@ -12270,7 +10929,6 @@ do
 			getgenv().CakeRequestWords = cakeRequestWords
 		end
 
-		-- true (with the word) when the line contains one of the CakeRequestWords
 		getgenv().dialogueAsksFor = function(cake)
 			local cakeRequestWords = getgenv().CakeRequestWords or {}
 
@@ -12283,7 +10941,6 @@ do
 			return false
 		end
 
-		-- sorts a dialogue line: "cake" (with the flavour asked for), "finished", "angry", ... or "none"
 		getgenv().classifyDialogue = function(text)
 			local order = nil
 
@@ -12300,7 +10957,6 @@ do
 			local lower = string.lower(text)
 			local mood = order and order.Mood or nil
 
-			-- true when the line matches one of the DialogueRules of this kind
 			local function matchesRule(kind)
 				local dialogueRules = getgenv().DialogueRules or {}
 
@@ -12366,7 +11022,6 @@ do
 			return "unknown", text, nil, mood
 		end
 
-		-- every dialogue line caught this session with how it was classified
 		getgenv().DialogueHistory = function()
 			local dialogueLog = getgenv().DialogueLog or {}
 
@@ -12393,10 +11048,6 @@ do
 			return dialogueLog, report
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.32 Big Mom / cakes: find, carry, deliver
-		-- --------------------------------------------------------------------
-
 		getgenv().cakePosition = function(instance)
 			if not instance then
 				return nil
@@ -12413,7 +11064,6 @@ do
 			return ok and result or nil
 		end
 
-		-- the closest cake of a flavour in the room: model, prompt, main part and distance
 		getgenv().findCake = function(flavour, children)
 			flavour = flavour or getgenv().wantedCake()
 
@@ -12468,7 +11118,6 @@ do
 
 		getgenv().CakeWaitRate = getgenv().CakeWaitRate or 0.25
 
-		-- waits up to `timeout` seconds for a cake of the flavour to appear; same returns as findCake
 		getgenv().waitForCake = function(flavour, timeout)
 			local wanted = flavour or getgenv().wantedCake()
 
@@ -12502,7 +11151,6 @@ do
 				)
 		end
 
-		-- report of how many cakes of each flavour are in the room
 		getgenv().CakeCounts = function()
 			local lines = {}
 			local names = {}
@@ -12532,7 +11180,6 @@ do
 
 		getgenv().CakePromptHold = getgenv().CakePromptHold or 1
 
-		-- fires the cake's proximity prompt to pick it up; false with a reason when it cannot
 		getgenv().carryCake = function(instance)
 			if not instance or not instance.Parent then
 				return false, "no prompt"
@@ -12553,7 +11200,6 @@ do
 			return true
 		end
 
-		-- report on the current dialogue line and the cake it points at
 		getgenv().CakeInfo = function()
 			local lineText, lineSource, lineObj = getgenv().dialogueText()
 			local lineKind, _lineText, lineOrder, lineMood = getgenv().classifyDialogue(lineText)
@@ -12638,7 +11284,6 @@ do
 
 		getgenv().CakeDeletePrompt = getgenv().CakeDeletePrompt == true
 
-		-- the part to walk to on a cake model (its Main part, else the biggest part)
 		getgenv().cakeMain = function(instance)
 			if not instance then
 				return nil
@@ -12677,7 +11322,6 @@ do
 			return main.Size.X * main.Size.Y * main.Size.Z
 		end
 
-		-- every cake of a flavour with its main part and size, biggest first
 		local function cakesByFlavour(flavour, children)
 			local wanted = flavour or getgenv().wantedCake()
 
@@ -12713,7 +11357,6 @@ do
 
 		getgenv().cakesByFlavour = cakesByFlavour
 
-		-- the biggest cake of a flavour (cake, main part, prompt, volume) and how many there are
 		getgenv().biggestCake = function(flavour, children)
 			local cakes = getgenv().cakesByFlavour(flavour, children)
 			local biggest = cakes[1]
@@ -12725,7 +11368,6 @@ do
 			return biggest.cake, biggest.main, biggest.prompt, biggest.vol, #cakes
 		end
 
-		-- report of the cake sizes for a flavour
 		getgenv().CakeSizes = function(flavour)
 			local wanted = flavour or getgenv().wantedCake()
 
@@ -12770,7 +11412,6 @@ do
 
 		getgenv().EKeyLead = getgenv().EKeyLead or 0.4
 
-		-- presses E (after `lead` seconds, else EKeyLead)
 		getgenv().tapE = function(lead)
 			local delay = tonumber(lead) or tonumber(getgenv().EKeyLead) or 0
 
@@ -12793,7 +11434,6 @@ do
 
 		getgenv().ClickDelay = getgenv().ClickDelay or 0.5
 
-		-- waits ClickDelay seconds before a click; false when there is no delay
 		getgenv().waitBeforeClick = function(label)
 			local delay = tonumber(getgenv().ClickDelay) or 0.5
 
@@ -12812,7 +11452,6 @@ do
 			return true
 		end
 
-		-- starts watching an instance for a sound by name; check watch.fired later
 		getgenv().armSoundWatch = function(instance, soundName)
 			local watch = { fired = false, sound = nil, name = soundName }
 
@@ -12830,7 +11469,6 @@ do
 			return watch
 		end
 
-		-- waits until a sound watch fires; false with a reason after `timeout` seconds
 		getgenv().waitSoundWatch = function(watch, timeout)
 			local deadline = tick() + (timeout or 8)
 
@@ -12866,7 +11504,6 @@ do
 		getgenv().ArriveStrict = getgenv().ArriveStrict == true
 		getgenv().ArriveSettles = getgenv().ArriveSettles or 0
 
-		-- after arriving, stands still for ArriveSettle seconds and checks we did not drift off the target
 		getgenv().settleAfterArrive = function(target, label, reach)
 			pcall(stopTween)
 			local settle = tonumber(getgenv().ArriveSettle) or 1
@@ -12914,7 +11551,6 @@ do
 			return true, magnitude
 		end
 
-		-- tweens to a CFrame and waits until within `distance` (then settles); false with a reason on failure
 		getgenv().goTo = function(target, label, distance)
 			distance = distance or 8
 			pcall(stopTween)
@@ -12962,7 +11598,6 @@ do
 			return settled, string.format("did not reach %s within %.0fs", labelText, getgenv().TravelTimeout or 30)
 		end
 
-		-- picks up one cake and drops it at the drop point, waiting for the pick-up and drop sounds
 		getgenv().deliverOneCake = function(instance, cakePart, flavour)
 			if not (instance and instance.Parent) then
 				return false, "the cake went away"
@@ -13061,7 +11696,6 @@ do
 						continue
 					end
 
-					-- the dump lost the call that removed the prompt, so every prompt is counted
 					count += 1
 				end
 
@@ -13081,7 +11715,6 @@ do
 
 		getgenv().CakeDeliverMax = getgenv().CakeDeliverMax or 6
 
-		-- delivers every cake Big Mom asked for; returns success, how many were delivered, and a reason
 		getgenv().deliverCake = function(flavour)
 			local wanted = flavour or getgenv().wantedCake()
 
@@ -13217,10 +11850,6 @@ do
 
 		getgenv().CakeStageBoxes = getgenv().CakeStageBoxes or setmetatable({}, { __mode = "k" })
 
-		-- --------------------------------------------------------------------
-		-- 3.33 Big Mom / Whole Cake rooms and camping
-		-- --------------------------------------------------------------------
-
 		getgenv().wholeCakeRoomsRaw = function()
 			local cakeRoomPath = getgenv().CakeRoomPath or {}
 			local service = Workspace
@@ -13249,7 +11878,6 @@ do
 		do
 			getgenv().CakeRoomsMemo = getgenv().CakeRoomsMemo or {}
 
-			-- the dungeon rooms (memoised briefly)
 			getgenv().wholeCakeRooms = function()
 				local cakeRoomsMemo = getgenv().CakeRoomsMemo
 				local now = tick()
@@ -13272,7 +11900,6 @@ do
 			getgenv().CakeBoxGap = getgenv().CakeBoxGap or 0.05
 			getgenv().CakeBoxedAt = getgenv().CakeBoxedAt or 0
 
-			-- bounding box of a dungeon room (cached briefly)
 			getgenv().roomBox = function(model)
 				if not (model and model.Parent) then
 					return nil
@@ -13323,7 +11950,6 @@ do
 			getgenv().CakeStageStill = getgenv().CakeStageStill or 10
 			getgenv().CakeStageMemo = getgenv().CakeStageMemo or {}
 
-			-- which dungeon room we are in (or nearest), the room model, how it was decided, and the distance
 			getgenv().currentCakeStage = function(position)
 				if not position then
 					local humanoidRootPart = localPlayer.Character
@@ -13346,7 +11972,6 @@ do
 					return
 				end
 
-				-- stores the room result in the memo and returns it
 				local function remember(name, room, how, dist)
 					local pos = position
 					cakeStageMemo.at = now
@@ -13475,7 +12100,6 @@ do
 
 			getgenv().BusoFromRoom = getgenv().BusoFromRoom or "4"
 
-			-- true when buso haki may be used here (from room BusoFromRoom on)
 			getgenv().busoAllowedNow = function()
 				local busoFromRoom = getgenv().BusoFromRoom
 
@@ -13513,7 +12137,6 @@ do
 				getgenv().CampBossOnly["5"] = true
 			end
 
-			-- living mobs inside a camp room's box
 			getgenv().campMobs = function(instance)
 				local mobs = {}
 				local npcs = Workspace:FindFirstChild("NPCs")
@@ -13580,7 +12203,6 @@ do
 		getgenv().CampSince = {}
 		getgenv().CampClearAt = {}
 
-		-- the camp room we are in, its model and its living mobs; nil when not in a camp room
 		getgenv().campCheck = function()
 			if getgenv().CampClear == false then
 				return nil
@@ -13606,7 +12228,6 @@ do
 		getgenv().BacktrackSince = {}
 		getgenv().BacktrackGaveUp = {}
 
-		-- true (with room numbers) when we are back in an earlier room than the deepest one reached
 		local function backtrackingNow()
 			if getgenv().Backtrack == false then
 				return false
@@ -13644,7 +12265,6 @@ do
 
 		getgenv().BacktrackRoom = nil
 
-		-- remembers the deepest room reached this run (forgotten after a while outside the dungeon)
 		getgenv().noteRoomDepth = function(roomName, how)
 			if getgenv().reactionOwnsUs() then
 				return
@@ -13707,7 +12327,6 @@ do
 		getgenv().LastDungeonPos = nil
 		getgenv().LastDungeonAt = 0
 
-		-- remembers where we last were inside a room, used to walk back after being thrown out
 		getgenv().noteInsideRoom = function(roomName, how, instance)
 			if getgenv().reactionOwnsUs() then
 				return false
@@ -13740,7 +12359,6 @@ do
 				or getgenv().EvadingBoss == true
 		end
 
-		-- walks back into the room after being pushed out of it; true when we are inside (or gave up)
 		getgenv().backIntoRoom = function(instance)
 			local returnOff = getgenv().RoomReturn == false
 
@@ -13865,7 +12483,6 @@ do
 		getgenv().WholeCakeLastLive = nil
 		getgenv().WholeCakeNodeMemo = {}
 
-		-- the WholeCake model (path first, then a memoised search)
 		getgenv().wholeCakeNode = function()
 			local path = getgenv().resolvePath(Workspace, getgenv().WholeCakePath)
 
@@ -13899,7 +12516,6 @@ do
 			return wholeCake
 		end
 
-		-- true when WholeCake's particle emitters are lit (Big Mom beaten), with a reason and counts
 		getgenv().wholeCakeLiveRaw = function()
 			local wholeCake = getgenv().wholeCakeNode()
 
@@ -13942,7 +12558,6 @@ do
 
 		getgenv().WholeCakeLiveMemo = {}
 
-		-- wholeCakeLiveRaw, memoised for WholeCakeLiveFor seconds
 		getgenv().wholeCakeLive = function()
 			local wholeCakeLiveMemo = getgenv().WholeCakeLiveMemo
 
@@ -13959,7 +12574,6 @@ do
 			return live, why, litCount, total
 		end
 
-		-- marks Big Mom as beaten (once) and logs how it was decided
 		getgenv().noteBeaten = function(bigMomBeatenHow)
 			if getgenv().BigMomBeaten then
 				return
@@ -14019,7 +12633,6 @@ do
 			end
 		end)
 
-		-- report on the WholeCake beaten check
 		getgenv().WholeCakeInfo = function()
 			local live, why, litCount, total = getgenv().wholeCakeLive()
 			local liveText = live == nil and "UNREADABLE" or live and "LIT = she is beaten" or "dark = not beaten"
@@ -14129,10 +12742,6 @@ do
 
 		getgenv().MirrorVisibleTol = getgenv().MirrorVisibleTol or 0.95
 
-		-- --------------------------------------------------------------------
-		-- 3.34 Big Mom / mirror, after-boss flow, Katakuri exit
-		-- --------------------------------------------------------------------
-
 		getgenv().mirrorParts = function()
 			local descendants = {}
 			local mirrorPaths = getgenv().MirrorPaths or {}
@@ -14157,7 +12766,6 @@ do
 			return descendants
 		end
 
-		-- true (with a reason) when the post-boss mirror is visible
 		getgenv().mirrorVisible = function()
 			local mirrors = getgenv().mirrorParts()
 
@@ -14201,7 +12809,6 @@ do
 				visiblePart
 		end
 
-		-- true (with the step and part) when a part of the after-boss chain has appeared
 		getgenv().postBossPortalOpen = function()
 			local afterBossChain = getgenv().AfterBossChain or {}
 
@@ -14216,7 +12823,6 @@ do
 			return false
 		end
 
-		-- report on the mirror parts and their transparency
 		getgenv().MirrorInfo = function()
 			local visible, visibleWhy = getgenv().mirrorVisible()
 			local lines = { string.format("[Mirror] visible=%s - %s", tostring(visible), tostring(visibleWhy)) }
@@ -14244,7 +12850,6 @@ do
 			return report
 		end
 
-		-- the first TPBrick part in workspace whose path contains `path`
 		getgenv().findTPBrickBy = function(path)
 			local found
 
@@ -14275,7 +12880,6 @@ do
 			return found
 		end
 
-		-- the part for one step of the after-boss chain: exact path, cached, or found by name
 		getgenv().afterBossPart = function(stage)
 			local chain = (getgenv().AfterBossChain or {})[stage]
 
@@ -14337,7 +12941,6 @@ do
 
 		getgenv().MochiSeenAt = getgenv().MochiSeenAt or 0
 
-		-- Katakuri (Mochi Emperor) and his humanoid in workspace.NPCs, or nil
 		getgenv().mochiEmperor = function()
 			local npcs = Workspace:FindFirstChild("NPCs")
 
@@ -14363,7 +12966,6 @@ do
 
 		getgenv().BossSeenMemory = getgenv().BossSeenMemory or 900
 
-		-- true when this run got as far as room 5 or saw Big Mom
 		getgenv().reachedBossThisRun = function()
 			if (getgenv().CampSince or {})["5"] or ((getgenv().CampSeen or {})["5"] or 0) > 0 then
 				return true
@@ -14377,7 +12979,6 @@ do
 				and tick() - getgenv().BigMomSeenAt <= (getgenv().BossSeenMemory or 900)
 		end
 
-		-- true when the Big Mom fight is over for this run (lit WholeCake, open portal, Katakuri up, ...)
 		getgenv().bossFightDone = function()
 			local roomName, _room, how = getgenv().currentCakeStage()
 			local num = how == "inside" and tonumber(roomName) or nil
@@ -14505,7 +13106,6 @@ do
 		getgenv().AfterBossStoodDown = getgenv().AfterBossStoodDown or 0
 		getgenv().AfterBossRetry = getgenv().AfterBossRetry or 120
 
-		-- stops the after-boss chain (resets it to the first step)
 		getgenv().afterBossStandDown = function(reason)
 			getgenv().AfterBossStoodDown = tick()
 			getgenv().DeathOnAfterBoss = 0
@@ -14530,7 +13130,6 @@ do
 
 		getgenv().AfterBossDeaths = getgenv().AfterBossDeaths or 0
 
-		-- after dying during the after-boss chain, restarts that chain from the top
 		getgenv().afterBossRestart = function(reason)
 			getgenv().ReturnAfterDeath = false
 			getgenv().ReturnTries = 0
@@ -14558,7 +13157,6 @@ do
 			return true
 		end
 
-		-- moves the after-boss chain on to the next step
 		getgenv().afterBossAdvance = function(reason)
 			getgenv().AfterBossStage = (getgenv().AfterBossStage or 1) + 1
 			getgenv().AfterBossSince = nil
@@ -14609,7 +13207,6 @@ do
 		getgenv().MochiKilledAt = getgenv().MochiKilledAt or 0
 		getgenv().FarmRestarts = getgenv().FarmRestarts or 0
 
-		-- clears every "done" flag and starts the whole farm again from the Chateau door
 		getgenv().farmRestart = function(reason)
 			getgenv().BigMomBeaten = false
 			getgenv().BigMomBeatenAt = 0
@@ -14690,7 +13287,6 @@ do
 			return true
 		end
 
-		-- the part for one step of the exit chain out of Katakuri's mirror
 		getgenv().mochiExitPart = function(stage)
 			local chain = (getgenv().MochiExitChain or {})[stage]
 
@@ -14732,7 +13328,6 @@ do
 			return tpBrickBy, chain.why, how
 		end
 
-		-- one step of leaving the mirror after Katakuri dies and walking back to the start gate
 		getgenv().mochiExitTick = function(_unused, root)
 			local chainLen = #(getgenv().MochiExitChain or {})
 			local mochiExitStage = getgenv().MochiExitStage or 1
@@ -14931,7 +13526,6 @@ do
 		getgenv().MochiExitActive = false
 		getgenv().MochiKilledAt = 0
 
-		-- confirms Katakuri is dead (zero health) and starts the exit chain
 		getgenv().confirmMochiDeath = function(mochiConfirmedNPC, reason)
 			if bmStale() or not getgenv().EnableBigMom or getgenv().MochiExit == false then
 				return false
@@ -14961,7 +13555,6 @@ do
 			return true
 		end
 
-		-- report on the mirror exit chain
 		getgenv().MochiExitInfo = function()
 			local exitState = getgenv().MochiExit == false and "OFF" or "on"
 			local activeText = tostring(getgenv().MochiExitActive)
@@ -15019,7 +13612,6 @@ do
 			return report
 		end
 
-		-- one tick of what happens after Big Mom is beaten: the portal, the mirror and Katakuri
 		getgenv().afterBossTick = function(instance)
 			if getgenv().AfterBoss == false then
 				return true
@@ -15619,7 +14211,6 @@ do
 			return false
 		end
 
-		-- report on the after-boss chain
 		getgenv().AfterBossInfo = function()
 			local afterBossState = getgenv().AfterBoss == false and "OFF" or "on"
 
@@ -15683,10 +14274,6 @@ do
 			return report
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.35 Big Mom / room bookkeeping and offsets
-		-- --------------------------------------------------------------------
-
 		getgenv().declareRoomDone = function(roomName, why)
 			local doneKey = string.format("%s in room %s", tostring(why), tostring(roomName))
 			local hadExit = getgenv().ExitFromRoom ~= nil
@@ -15714,7 +14301,6 @@ do
 		getgenv().NamedOffsetLog = getgenv().NamedOffsetLog ~= false
 		getgenv().BigMomOffsetName = getgenv().BigMomOffsetName or "Big Mama"
 
-		-- sets (or shows) how high above Big Mom we sit; returns whether it changed
 		getgenv().BigMomOffset = function(newY)
 			local bigMomOffsetName = getgenv().BigMomOffsetName or "Big Mama"
 			getgenv().MobOffsetByName = getgenv().MobOffsetByName or {}
@@ -15773,7 +14359,6 @@ do
 			return changed
 		end
 
-		-- the per-name chase offset for this NPC, and the name it matched
 		getgenv().namedChaseOffset = function(npc)
 			if not (npc and npc.Name) then
 				return nil
@@ -15795,7 +14380,6 @@ do
 			return nil
 		end
 
-		-- report on the camp room we are in: mobs alive, seen, and whether it is cleared
 		getgenv().CampInfo = function()
 			local campRoom, instances, reportLines, format, aliveCount
 
@@ -15883,7 +14467,6 @@ do
 			return nil
 		end
 
-		-- report on which room we are in and every room's box
 		getgenv().CakeStage = function()
 			local roomName, roomModel, how, dist = getgenv().currentCakeStage()
 			local labelText = tostring(getgenv().cakeStageLabel(roomName) or "nowhere")
@@ -15921,7 +14504,6 @@ do
 		getgenv().BigMomRoomRadius = getgenv().BigMomRoomRadius or 1500
 		getgenv().InCakeRoomByStage = getgenv().InCakeRoomByStage ~= false
 
-		-- true when we are in a cake room or at the start point (with the distance)
 		getgenv().inCakeRoom = function()
 			local rootPart = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
 
@@ -15961,7 +14543,6 @@ do
 			return CFrame.new(position.X, math.min(position.Y, position.Y - instance.Size.Y / 2 + spot), position.Z)
 		end
 
-		-- true when a position is inside a part's box (plus `pad` studs)
 		getgenv().insidePart = function(instance, position, pad)
 			if not (instance and instance:IsA("BasePart") and position) then
 				return false
@@ -16033,10 +14614,6 @@ do
 		getgenv().MochiAutoDodge = getgenv().MochiAutoDodge == true
 
 		getgenv().MochiDamageEvidence = getgenv().MochiDamageEvidence or {}
-
-		-- --------------------------------------------------------------------
-		-- 3.36 Big Mom / Katakuri moves
-		-- --------------------------------------------------------------------
 
 		getgenv().learnMochiDamage = function(animId, damage, playAt)
 			local noAnim = not animId
@@ -16190,7 +14767,7 @@ do
 		getgenv().MochiShouts = getgenv().MochiShouts or 0
 
 		do
-			-- the longest known Katakuri move name found in a line of text
+
 			local function mochiShoutName(text)
 				if type(text) ~= "string" then
 					return nil
@@ -16212,7 +14789,6 @@ do
 			getgenv().mochiShoutName = mochiShoutName
 		end
 
-		-- the move name Katakuri just shouted (from his last dialogue line), used once; nil if none
 		getgenv().takeMochiShout = function()
 			local lastDialogue = getgenv().LastDialogue
 
@@ -16262,7 +14838,6 @@ do
 		getgenv().MochiFirstSeen = getgenv().MochiFirstSeen or {}
 		getgenv().MochiNewLog = getgenv().MochiNewLog ~= false
 
-		-- records a Katakuri animation track, links it to the move he shouted, logs unlisted ones
 		getgenv().noteMochiAnim = function(track)
 			if getgenv().MochiSpy == false then
 				return
@@ -16391,7 +14966,6 @@ do
 				or "?"
 		end
 
-		-- report of Katakuri's tracks with damage per play
 		getgenv().MochiMoves = function()
 			local rows = {}
 			local mochiPlays = getgenv().MochiPlays or {}
@@ -16463,7 +15037,6 @@ do
 			local connections = {}
 			local lastSeen = nil
 
-			-- disconnects every connection in the list
 			local function disconnectAll()
 				for _, connection in ipairs(connections) do
 					pcall(function()
@@ -16582,17 +15155,12 @@ do
 			getgenv().ChateauDoorModelPath = doorModelPath
 		end
 
-		-- --------------------------------------------------------------------
-		-- 3.37 Big Mom / chateau door and start point
-		-- --------------------------------------------------------------------
-
 		getgenv().ChateauDoorNode = function()
 			return getgenv().resolvePath(Workspace, getgenv().ChateauDoorModelPath)
 		end
 
 		getgenv().DoorVFXLog = getgenv().DoorVFXLog ~= false
 
-		-- true when the Chateau door VFX are lit (open), with a reason and counts; nil when not loaded
 		getgenv().chateauDoorOpen = function()
 			local door = getgenv().ChateauDoorNode()
 
@@ -16710,7 +15278,6 @@ do
 			end
 		end)
 
-		-- report on the Chateau door check
 		getgenv().ChateauDoorInfo = function()
 			local doorOpen, doorWhy, liveCount, totalCount = getgenv().chateauDoorOpen()
 			local report = string.format(
@@ -16738,7 +15305,6 @@ do
 		getgenv().DoorBackoffAt = getgenv().DoorBackoffAt or 0
 		getgenv().DoorWaitSaid = getgenv().DoorWaitSaid or 0
 
-		-- true when the dungeon and its rooms are loaded, with a reason
 		getgenv().dungeonLoaded = function()
 			local env = Workspace:FindFirstChild("Env")
 
@@ -16821,7 +15387,6 @@ do
 		getgenv().DoorPortalSound = getgenv().DoorPortalSound or "TPPortalLoop"
 		getgenv().DoorParticleClass = getgenv().DoorParticleClass or "ParticleEmitter"
 
-		-- the instance if it is a BasePart, else its first BasePart descendant
 		getgenv().anyBasePart = function(instance)
 			if not instance then
 				return nil
@@ -16843,7 +15408,6 @@ do
 		getgenv().DoorNeonCache = getgenv().DoorNeonCache or setmetatable({}, { __mode = "k" })
 		getgenv().DoorNeonRetry = getgenv().DoorNeonRetry or 2
 
-		-- the neon part on a door model that shows whether it is open (cached)
 		getgenv().doorNeonPart = function(instance)
 			if not instance then
 				return nil
@@ -16924,8 +15488,6 @@ do
 
 		getgenv().DoorReadMemo = getgenv().DoorReadMemo or setmetatable({}, { __mode = "k" })
 
-		-- true when a door's neon is the open colour (and has its particles / portal sound if required), with
-		-- why
 		getgenv().doorIsOpen = function(instance)
 			if not instance then
 				return false, "no part"
@@ -17056,7 +15618,6 @@ do
 			return open, why
 		end
 
-		-- the exit door part of a room and a label; nil (with why) when none is open yet
 		getgenv().roomExitPart = function(instance)
 			if not (instance and instance.Parent) then
 				return nil
@@ -17142,7 +15703,6 @@ do
 		getgenv().ExitDoorDoneHold = getgenv().ExitDoorDoneHold or 1.5
 		getgenv().ExitDoorLitSince = getgenv().ExitDoorLitSince or {}
 
-		-- true once a room's exit door has read open for ExitDoorDoneHold seconds (the room is done)
 		getgenv().exitDoorSaysDone = function(instance)
 			if getgenv().ExitDoorDone == false then
 				return false
@@ -17195,7 +15755,6 @@ do
 			return true, exitLabel, exitPart
 		end
 
-		-- report of every room's exit door and whether it counts as done
 		getgenv().ExitDoorInfo = function()
 			local doneState = getgenv().ExitDoorDone == false and "OFF" or "on"
 
@@ -17231,10 +15790,6 @@ do
 
 		getgenv().StopAtRoomLogged = getgenv().StopAtRoomLogged or {}
 
-		-- --------------------------------------------------------------------
-		-- 3.38 Big Mom / exit doors and portals
-		-- --------------------------------------------------------------------
-
 		getgenv().mayLeaveRoom = function(roomName)
 			local stopAtRoom = getgenv().StopAtRoom
 
@@ -17257,7 +15812,6 @@ do
 		getgenv().SeatStepMax = getgenv().SeatStepMax or 3
 		getgenv().SeatSteps = getgenv().SeatSteps or 0
 
-		-- moves a part to a position in small steps (so seat/portal triggers fire)
 		getgenv().stepTo = function(part, targetPos, label, opts)
 			if not ((part and part.Parent) and targetPos) then
 				return false
@@ -17325,7 +15879,6 @@ do
 			getgenv().PortalWaitSince = nil
 		end
 
-		-- when standing in a portal does not take us, steps out and back in to fire it again
 		getgenv().knockPortal = function(instance, spot, label)
 			if getgenv().PortalKnock == false then
 				return false
@@ -17418,7 +15971,6 @@ do
 		getgenv().ExitApproach = getgenv().ExitApproach or 8
 		getgenv().ExitSeatFrom = getgenv().ExitSeatFrom or 22
 
-		-- a spot in front of an exit door on the side we come from
 		getgenv().exitApproachCF = function(exitPart, spot, fromPos)
 			if not (exitPart and spot) then
 				return spot
@@ -17456,7 +16008,6 @@ do
 		getgenv().ExitSeatOn = nil
 		getgenv().ExitSeatCount = 0
 
-		-- counts how often we stood on an exit; after too many tries it is parked as not the way out
 		getgenv().noteExitSeat = function(exitSeatOn, roomName)
 			if getgenv().ExitSeatOn ~= exitSeatOn then
 				getgenv().ExitSeatOn = exitSeatOn
@@ -17489,7 +16040,7 @@ do
 		end
 
 		do
-			-- true while a room's exit is parked as not working
+
 			local function exitIsBlocked(roomName)
 				local blocked = (getgenv().ExitBlocked or {})[tostring(roomName)]
 
@@ -17508,7 +16059,6 @@ do
 			getgenv().exitIsBlocked = exitIsBlocked
 		end
 
-		-- the exit to take from the current room, with a label (nil with why when there is none)
 		getgenv().cakeExitPart = function()
 			local _name, room, how = getgenv().currentCakeStage()
 
@@ -17556,7 +16106,6 @@ do
 			return nil
 		end
 
-		-- report of every room's door colour and whether it reads open
 		getgenv().DoorInfo = function()
 			local doorOpenColour = getgenv().DoorOpenColour
 			local red = math.floor(doorOpenColour.R * 255 + 0.5)
@@ -17628,10 +16177,6 @@ do
 		getgenv().BookPuzzle = getgenv().BookPuzzle ~= false
 		getgenv().BookLog = getgenv().BookLog ~= false
 
-		-- --------------------------------------------------------------------
-		-- 3.39 Big Mom / puzzle: books
-		-- --------------------------------------------------------------------
-
 		getgenv().firstBasePart = function(instance)
 			if not instance then
 				return nil
@@ -17650,7 +16195,6 @@ do
 			return nil
 		end
 
-		-- the biggest BasePart in a model (or the part itself)
 		getgenv().biggestBasePart = function(instance)
 			if not instance then
 				return nil
@@ -17677,7 +16221,6 @@ do
 			return found
 		end
 
-		-- the part whose colour a book shows (its Recolorable), and where it was found
 		getgenv().recolorablePart = function(instance)
 			if not instance then
 				return nil
@@ -17704,7 +16247,6 @@ do
 			return getgenv().biggestBasePart(instance), "its biggest part - no " .. bookColorName
 		end
 
-		-- the book puzzle's hint node in a sub-room
 		getgenv().bookHintNode = function(instance)
 			if not instance then
 				return nil
@@ -17725,7 +16267,6 @@ do
 			return nil
 		end
 
-		-- the book puzzle's sub-rooms in the current room
 		getgenv().bookSubRooms = function()
 			local room
 			room, room = getgenv().currentCakeStage()
@@ -17755,7 +16296,6 @@ do
 			return subRooms
 		end
 
-		-- the book sub-room we are standing in, else the nearest one by its spawn
 		getgenv().bookSubRoom = function()
 			local subRooms = getgenv().bookSubRooms()
 
@@ -17845,7 +16385,6 @@ do
 
 		getgenv().BookHintPartNames = getgenv().BookHintPartNames or { "Recolorable", "Hint" }
 
-		-- the hint colour of a book sub-room, the part it came from, and a note
 		getgenv().bookHintColor = function(subRoom)
 			subRoom = subRoom or getgenv().bookSubRoom()
 
@@ -17909,8 +16448,6 @@ do
 			return mainPart.Color, mainPart, "its biggest part - nothing better to go on", subRoom
 		end
 
-		-- the book choices in a sub-room with their distance to the hint colour (the dump lost the sort's
-		-- comparison, so they are in no set order)
 		getgenv().bookChoices = function(instance)
 			if not instance then
 				instance = getgenv().bookSubRoom()
@@ -17973,14 +16510,12 @@ do
 				end
 			end
 
-			-- the dump lost the comparison, so this sort leaves no meaningful order
 			table.sort(choices, function(a, b) end)
 			return choices, hint, instance
 		end
 
 		getgenv().BookTouchName = getgenv().BookTouchName or "Part"
 
-		-- the part to touch on a book choice, and where it was found
 		getgenv().bookTouchPart = function(instance)
 			if not instance then
 				return nil
@@ -18008,7 +16543,6 @@ do
 
 		getgenv().BookExitNames = getgenv().BookExitNames or { "Exit" }
 
-		-- the book whose colour matches the hint (with the distance, the choices, the hint and the room)
 		getgenv().bookMatch = function(subRoom)
 			local choices, hint, room = getgenv().bookChoices(subRoom)
 
@@ -18067,7 +16601,6 @@ do
 			return best.model, best.dist, choices, hint, room
 		end
 
-		-- report on the book puzzle in this room
 		getgenv().BookInfo = function()
 			local subRoom, subWhy = getgenv().bookSubRoom()
 
@@ -18193,10 +16726,6 @@ do
 		getgenv().OrbQuietSince = getgenv().OrbQuietSince or 0
 		getgenv().OrbPingQueue = {}
 
-		-- --------------------------------------------------------------------
-		-- 3.40 Big Mom / puzzle: soul orbs
-		-- --------------------------------------------------------------------
-
 		getgenv().isOrbPing = function(sound)
 			if not sound or sound.ClassName ~= "Sound" then
 				return false
@@ -18225,7 +16754,6 @@ do
 			return false
 		end
 
-		-- remembers that an orb ping was heard; false when pings are not used
 		getgenv().notePing = function()
 			if getgenv().OrbUsePing == false then
 				return false
@@ -18244,7 +16772,6 @@ do
 			return true
 		end
 
-		-- the dungeon room with the soul orb tree (CenterTree)
 		getgenv().orbRoom = function()
 			for _, wholeCakeRoom in ipairs(getgenv().wholeCakeRooms()) do
 				local interactables = wholeCakeRoom:FindFirstChild("Interactables")
@@ -18257,7 +16784,6 @@ do
 			return nil
 		end
 
-		-- the soul orb part in the orb room
 		getgenv().orbPart = function(room)
 			local orbRoom = room or getgenv().orbRoom()
 
@@ -18278,7 +16804,6 @@ do
 			return nil
 		end
 
-		-- the folder with the sunflowers in the orb room
 		getgenv().soulFlowers = function(room)
 			local orbRoom = room or getgenv().orbRoom()
 
@@ -18295,7 +16820,6 @@ do
 			return orbRoom
 		end
 
-		-- the OrbPalette colour name closest to a Color3, and the distance
 		getgenv().orbColourName = function(colour)
 			local bestDist = math.huge
 			local iterFn, iterState, iterStart = ipairs(getgenv().OrbPalette or {})
@@ -18315,7 +16839,6 @@ do
 			return name, bestDist
 		end
 
-		-- the sunflower for a colour, the part to stand on, and how it was matched
 		getgenv().flowerFor = function(name, flowers)
 			local flowerFolder = flowers or getgenv().soulFlowers()
 
@@ -18383,10 +16906,8 @@ do
 		getgenv().FlowerCamSettle = getgenv().FlowerCamSettle or 0.15
 		getgenv().FlowerCamHold = getgenv().FlowerCamHold or 0.2
 
-		-- empty in the dump (its body is missing)
 		getgenv().flowerPrompt = function() end
 
-		-- world position of a prompt's parent (attachment, part or model)
 		getgenv().promptWorldPos = function(instance)
 			local parent = instance and instance.Parent
 
@@ -18410,8 +16931,7 @@ do
 		end
 
 		do
-			-- presses E on a sunflower. The camera is switched to Scriptable around the press but never aimed
-			-- (the dump lost the aiming), then put back
+
 			local function pressFlowerE(instance, prompt, label)
 				if getgenv().FlowerCamLook == false or not (instance and instance.Parent) then
 					return getgenv().tapE(0)
@@ -18457,8 +16977,6 @@ do
 			getgenv().pressFlowerE = pressFlowerE
 		end
 
-		-- walks to each sunflower of the orb's colour pattern in order and presses it; true when all were
-		-- pressed
 		getgenv().answerOrbPattern = function(pattern)
 			local flowers = getgenv().soulFlowers()
 
@@ -18565,7 +17083,7 @@ do
 		end
 
 		do
-			-- the orb puzzle report (in the dump it hits the anti-tamper trap when the orb exists)
+
 			local function orbInfo()
 				local room = getgenv().orbRoom()
 				local orb = getgenv().orbPart(room)
@@ -18602,7 +17120,6 @@ do
 					local _colourDist
 					character, _colourDist = getgenv().orbColourName(orb.Color)
 
-					error("[Tensen] anti-tamper trap reached (the original freezes the client here)")
 				end
 
 				local myRoot = localPlayer.Character
@@ -18646,7 +17163,6 @@ do
 			getgenv().OrbInfo = orbInfo
 		end
 
-		-- colour name of an orb ping part (when close enough to a palette colour)
 		getgenv().adoptOrbColour = function(instance)
 			if not (instance and instance.Parent) then
 				return nil
@@ -18661,8 +17177,6 @@ do
 			return nil
 		end
 
-		-- answers an orb round with the recorded pattern; the last round (OrbFinalLength colours) counts as
-		-- won
 		getgenv().orbAnswerNow = function(pattern, label)
 			local count = #pattern
 
@@ -18723,7 +17237,6 @@ do
 			bmLog(ran or "[Orb] the answer errored: " .. tostring(answered))
 		end
 
-		-- records the colour pattern the orb shows and answers it once the orb goes quiet
 		getgenv().orbRecord = function(pattern, source)
 			if not pattern then
 				return false
@@ -18778,7 +17291,6 @@ do
 			return true
 		end
 
-		-- true when an orb ping was heard within OrbPingGrace seconds
 		getgenv().orbPingLive = function()
 			if getgenv().OrbUsePing == false then
 				return false
@@ -18794,7 +17306,6 @@ do
 		task.spawn(function()
 			local obj = setmetatable({}, { __mode = "k" })
 
-			-- watches for the orb's colour pings
 			local function onOrbPing(descendant, late)
 				if obj[descendant] then
 					return
@@ -18980,10 +17491,6 @@ do
 		getgenv().RespawnedAt = getgenv().RespawnedAt or 0
 		getgenv().LastDeathChar = nil
 
-		-- --------------------------------------------------------------------
-		-- 3.41 Big Mom / death return
-		-- --------------------------------------------------------------------
-
 		getgenv().cakeRoomByName = function(roomName)
 			if roomName == nil then
 				return nil
@@ -18998,7 +17505,6 @@ do
 			return nil
 		end
 
-		-- drops a pending walk-back after death and logs why
 		getgenv().clearDeathReturn = function(reason)
 			if getgenv().ReturnAfterDeath and getgenv().DeathReturnLog ~= false and getgenv().BMLog then
 				getgenv().BMLog(
@@ -19013,7 +17519,6 @@ do
 			getgenv().ReturnTries = 0
 		end
 
-		-- remembers where and in which room we died so we can walk back there
 		getgenv().noteDeath = function(deathPos, reason)
 			deathPos = deathPos or getgenv().LastInsidePos or getgenv().LastDungeonPos
 			local roomName, _room, how = getgenv().currentCakeStage(deathPos)
@@ -19066,7 +17571,6 @@ do
 			end
 		end
 
-		-- hooks a character's death so noteDeath runs when it dies
 		getgenv().watchDeath = function(lastDeathChar)
 			if not lastDeathChar then
 				return
@@ -19105,7 +17609,6 @@ do
 			end)
 		end
 
-		-- after respawning, walks back to the room we died in; true when there (or nothing to do)
 		getgenv().returnToDeathFloor = function(instance)
 			local returnOff = getgenv().DeathReturn == false
 			local skipReturn = returnOff or not getgenv().ReturnAfterDeath
@@ -19282,10 +17785,6 @@ do
 			pcall(getgenv().noteDeath, lastInsidePos, "respawned, no Died event")
 		end)
 
-		-- --------------------------------------------------------------------
-		-- 3.42 Big Mom / main farm loop
-		-- --------------------------------------------------------------------
-
 		task.spawn(function()
 			getgenv().watchDeath(localPlayer.Character)
 		end)
@@ -19303,7 +17802,6 @@ do
 			local orbRoomNow, waitForBoss
 			local busySince = nil
 
-			-- main farm loop
 			while true do
 				if not task.wait(getgenv().BigMomRate or 0.25) then
 					break
@@ -19380,7 +17878,6 @@ do
 					busySince = nil
 				end
 
-				-- what is she saying
 				do
 					local _
 					dialogueKey, _, dialogueAt = getgenv().dialogueText()
@@ -19413,7 +17910,6 @@ do
 					getgenv().noteInsideRoom(roomName, roomHow, character:FindFirstChild("HumanoidRootPart"))
 				end
 
-				-- inside the dungeon
 				if not getgenv().backIntoRoom(character) then
 					continue
 				end
@@ -19450,7 +17946,6 @@ do
 					continue
 				end
 
-				-- camp rooms: kill everything, then wait for her
 				local checkCamp = getgenv().CampClear ~= false
 
 				if checkCamp then
@@ -19680,7 +18175,6 @@ do
 					end
 				end
 
-				-- cake floor done?
 				local checkCakeFloor = getgenv().CakeFloorDone ~= false
 					and dialogueKind ~= "finished"
 					and (not cakeOrder or dialogueKey == getgenv().HandledOrder)
@@ -19721,7 +18215,6 @@ do
 					end
 				end
 
-				-- orb puzzle done?
 				local orbSolved = getgenv().SoulOrbPuzzle ~= false
 					and getgenv().OrbSolved
 					and dialogueKind ~= "finished"
@@ -19759,7 +18252,6 @@ do
 					end
 				end
 
-				-- went through a door
 				local checkLeftRoom = dialogueKind == "finished"
 					and getgenv().inCakeRoom()
 					and getgenv().FinishedHandled ~= dialogueKey
@@ -19796,7 +18288,6 @@ do
 					end
 				end
 
-				-- room done, head for the exit
 				local readyToExit = dialogueKind == "finished"
 					and getgenv().inCakeRoom()
 					and getgenv().FinishedHandled ~= dialogueKey
@@ -20046,7 +18537,6 @@ do
 						end
 					end
 
-					-- waiting for an order / at the gate
 					if getgenv().inCakeRoom() then
 						if 0 < (getgenv().DoorSeats or 0) then
 							getgenv().DoorSeats = 0
@@ -20242,8 +18732,7 @@ do
 
 											if shouldLogSnap then
 												local snapLog = getgenv().BMLog
-												-- broken in the dump: the message never got passed, so this logs nothing
-												-- ("[Door] Within %d studs of '%s' - snapping straight onto the trigger so it definitely touches (x%d).")
+
 												snapLog()
 											end
 										else
@@ -20257,7 +18746,6 @@ do
 					continue
 				end
 
-				-- deliver the cake
 				getgenv().BigMomBusy = true
 				deliverRan, delivered, deliveredCount, deliverWhy = pcall(getgenv().deliverCake, cakeOrder)
 				getgenv().BigMomBusy = false
@@ -20289,10 +18777,6 @@ do
 				task.wait(1)
 			end
 		end)
-
-		-- --------------------------------------------------------------------
-		-- 3.43 Big Mom / diagnostics
-		-- --------------------------------------------------------------------
 
 		getgenv().BigMomFPS = function(enabled)
 			local delay = tonumber(enabled) or 6
@@ -20404,7 +18888,6 @@ do
 			return report
 		end
 
-		-- report on why the farm is doing what it is doing right now
 		local function bigMomWhy()
 			local character = localPlayer.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -20490,10 +18973,6 @@ do
 			getgenv().BigMomPrint(loadedMsg)
 		end)
 	end
-
-	-- ------------------------------------------------------------------------
-	-- 3.44 Big Mom / saved settings, Start/Stop/Restart
-	-- ------------------------------------------------------------------------
 
 	local BIGMOM_SETTINGS = {
 		"AutoStoreRate",
@@ -20598,7 +19077,6 @@ do
 	local savedSettings = nil
 	local count = 0
 
-	-- applies the hub's settings to the Big Mom module (speeds, hit wait, ...)
 	getgenv().ApplyBigMomConfig = function()
 		getgenv().TensenHubBigMom = true
 		getgenv().MainMenuPlaceId = 1730877806
@@ -20623,7 +19101,6 @@ do
 		getgenv().BigMomDebug = false
 	end
 
-	-- stops the Big Mom module and resets its movement and react state
 	getgenv().StopBigMom = function()
 		if not running then
 			return
@@ -20691,7 +19168,6 @@ do
 		end
 	end
 
-	-- starts the Big Mom module (initBigMom in a pcall); bigMomOnly limits it to the Big Mom farm
 	getgenv().StartBigMom = function(bigMomOnly)
 		getgenv().BigMomOnly = bigMomOnly == true
 
@@ -20774,7 +19250,6 @@ do
 		end)
 	end
 
-	-- stops and starts the Big Mom module again with the same mode
 	getgenv().RestartBigMom = function()
 		if not running then
 			return
@@ -20791,10 +19266,6 @@ do
 	end
 end
 
--- ============================================================================
--- 4. Hub
--- ============================================================================
-
 if not getgenv().AlreadyLoad then
 	getgenv().AlreadyLoad = true
 	getgenv().version = "ScriptIsUP?"
@@ -20810,9 +19281,6 @@ if not getgenv().AlreadyLoad then
 			or game.PlaceId == 6811831486
 			or game.PlaceId == 11424731604
 		then
-			-- ------------------------------------------------------------
-			-- 4.1 Hub / ESP defaults and global settings
-			-- ------------------------------------------------------------
 
 			if not isfolder("Tensen Hub") then
 				makefolder("Tensen Hub")
@@ -20905,7 +19373,6 @@ if not getgenv().AlreadyLoad then
 
 			local espColorCache = {}
 
-			-- the ESP colour for a kind, as a Color3
 			getgenv().ESPColor = function(kind)
 				local entry = getgenv().ESP[kind]
 
@@ -20929,7 +19396,6 @@ if not getgenv().AlreadyLoad then
 				return Color3.new(1, 1, 1)
 			end
 
-			-- true on touch devices or small screens
 			getgenv().ESPIsMobile = function()
 				local UserInputService = game:GetService("UserInputService")
 
@@ -20943,7 +19409,7 @@ if not getgenv().AlreadyLoad then
 			end
 
 			do
-				-- stores an ESP colour as plain numbers so it can be saved in the config
+
 				local function espSetColor(kind, colour)
 					if typeof(colour) ~= "Color3" then
 						return
@@ -20961,14 +19427,12 @@ if not getgenv().AlreadyLoad then
 
 			local queueAutoSave = function() end
 
-			-- runs the config autosave (queueAutoSave gets replaced once the config UI exists)
 			local function autosave()
 				if queueAutoSave then
 					queueAutoSave()
 				end
 			end
 
-			-- UI callback that stores the new value in getgenv()[key], then autosaves
 			local function saveTo(key)
 				return function(value)
 					getgenv()[key] = value
@@ -21401,10 +19865,6 @@ if not getgenv().AlreadyLoad then
 			getgenv().NormalizeSelectedItems = normalizeSelectedItems
 			local savedSelections = nil
 
-			-- ----------------------------------------------------------------
-			-- 4.2 Hub / saved dropdown selections
-			-- ----------------------------------------------------------------
-
 			local function savedOptionsFor(dropdownKey)
 				if savedSelections == nil then
 					savedSelections = {}
@@ -21465,7 +19925,6 @@ if not getgenv().AlreadyLoad then
 				return options
 			end
 
-			-- single-pick dropdown helper: the new selection, else the previous one
 			local function keepSinglePick(selected, previous, options)
 				if type(selected) == "table" then
 					selected = normalizeSelectedItems(selected)[1]
@@ -21600,7 +20059,6 @@ if not getgenv().AlreadyLoad then
 				local defaultFpsCap = nil
 				local lastTabbedOut = false
 
-				-- the FPS cap in use right now (executor, else the game setting, else 240)
 				local function currentFpsCap()
 					if type(getfpscap) == "function" then
 						local ok, result = pcall(getfpscap)
@@ -21621,7 +20079,6 @@ if not getgenv().AlreadyLoad then
 					return 240
 				end
 
-				-- the FPS cap to set: TabbedOutFPS when tabbed out, FPSCapValue when on, else nil
 				local function targetFpsCap()
 					if getgenv().TabbedOutSaver == true and not focused then
 						return math.clamp(tonumber(getgenv().TabbedOutFPS) or 10, 5, 60)
@@ -21636,7 +20093,6 @@ if not getgenv().AlreadyLoad then
 
 				getgenv().FPSCapSupported = type(setfpscap_) == "function"
 
-				-- caps FPS while the game is tabbed out (TabbedOutSaver); true when the cap changed
 				getgenv().RefreshFPSCap = function()
 					local tabbedOutSaver = (getgenv().TabbedOutSaver == true) and not focused
 
@@ -21700,7 +20156,6 @@ if not getgenv().AlreadyLoad then
 				local classNames =
 					{ ParticleEmitter = true, Trail = true, Smoke = true, Fire = true, Sparkles = true, Beam = true }
 
-				-- changes an object's property and remembers the old value so FPS boost can undo it
 				local function setTracked(object, property, value)
 					local old = object[property]
 
@@ -21730,7 +20185,6 @@ if not getgenv().AlreadyLoad then
 					object[property] = value
 				end
 
-				-- FPS boost: disables or simplifies one instance (effects, textures, surface appearances)
 				local function stripInstance(instance, _)
 					local className = instance.ClassName
 
@@ -21759,7 +20213,6 @@ if not getgenv().AlreadyLoad then
 					end
 				end
 
-				-- true for parts the FPS boost must not touch (terrain, characters, the map's key parts)
 				local function isProtectedPart(instance)
 					if instance == terrain then
 						return true
@@ -21778,7 +20231,6 @@ if not getgenv().AlreadyLoad then
 					return false
 				end
 
-				-- FPS boost: strips every instance in small time slices so the game does not freeze
 				local function applyTextures(fpsBoostTextures)
 					count += 1
 					local runId = count
@@ -21826,7 +20278,6 @@ if not getgenv().AlreadyLoad then
 					end)
 				end
 
-				-- FPS boost: turns off shadows, fog, atmosphere and other lighting effects
 				local function stripLighting()
 					pcall(setTracked, Lighting, "GlobalShadows", false)
 					pcall(setTracked, Lighting, "FogEnd", 1000000)
@@ -21848,7 +20299,6 @@ if not getgenv().AlreadyLoad then
 					end
 				end
 
-				-- undoes every change the FPS boost made, newest first
 				local function undoAll()
 					count += 1
 
@@ -21871,7 +20321,6 @@ if not getgenv().AlreadyLoad then
 				getgenv().FPSBoostStripped = 0
 				getgenv().FPSBoostReady = false
 
-				-- applies or undoes the FPS boost when its toggles changed
 				local function refreshFPSBoost()
 					local boostOn = getgenv().FPSBoost and true or false
 					local fpsBoostTextures = boostOn and (getgenv().FPSBoostTextures and true or false)
@@ -21929,10 +20378,6 @@ if not getgenv().AlreadyLoad then
 
 			local islandList = {}
 
-			-- ----------------------------------------------------------------
-			-- 4.3 Hub / islands and teleport spots
-			-- ----------------------------------------------------------------
-
 			if game.PlaceId ~= 1730877806 and game.PlaceId ~= 11424731604 then
 				local islands = workspace:FindFirstChild("Islands")
 
@@ -21974,7 +20419,6 @@ if not getgenv().AlreadyLoad then
 				return string.lower(string.gsub(tostring(name or ""), "[^%w]", ""))
 			end
 
-			-- the fixed teleport spot for an island name (matched loosely), or nil
 			getgenv().tpFixedSpot = function(name)
 				local tpFixedSpots = getgenv().TPFixedSpots
 
@@ -22017,7 +20461,6 @@ if not getgenv().AlreadyLoad then
 			table.sort(teleportNames)
 			local islandNames = {}
 
-			-- rebuilds the island list for the teleport dropdown from workspace.Islands
 			local function refreshIslands()
 				local islands = workspace:FindFirstChild("Islands")
 
@@ -22150,10 +20593,6 @@ if not getgenv().AlreadyLoad then
 				getgenv().FruitExtraNames = fruitExtraNames
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.4 Hub / fruit names
-			-- ----------------------------------------------------------------
-
 			getgenv().FruitFrontName = function(fullName)
 				local text = tostring(fullName or "")
 				local front = string.gsub(string.gsub(string.match(text, "^([^-]+)") or text, "^%s+", ""), "%s+$", "")
@@ -22169,7 +20608,6 @@ if not getgenv().AlreadyLoad then
 			getgenv().FruitNamesSaved = 0
 			getgenv().FruitNamesLoaded = 0
 
-			-- builds the fruit name list from the game (or a saved copy) for the fruit dropdowns
 			getgenv().BuildFruitNameSet = function()
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
@@ -22253,7 +20691,7 @@ if not getgenv().AlreadyLoad then
 						end
 
 						table.sort(list);
-						(getgenv().__TensenWF or writefile)(getgenv().FruitCacheFile, HttpService:JSONEncode(list))
+						writefile(getgenv().FruitCacheFile, HttpService:JSONEncode(list))
 						getgenv().FruitNamesSaved = #list
 					end)
 				end
@@ -22276,11 +20714,7 @@ if not getgenv().AlreadyLoad then
 			table.sort(fruitSet)
 			getgenv().SelectedFruitToStore = normalizeSelectedItems(getgenv().SelectedFruitToStore or {})
 
-			-- ----------------------------------------------------------------
-			-- 4.5 Hub / window and tabs
-			-- ----------------------------------------------------------------
-
-			local tensenUILib = getgenv().__TensenLS(
+			local tensenUILib = loadstring(
 				game:HttpGet("https://raw.githubusercontent.com/LeviOnTopLOL/Halloween/refs/heads/main/oxideui.lua")
 			)()
 			getgenv().TensenUILib = tensenUILib
@@ -22403,7 +20837,6 @@ if not getgenv().AlreadyLoad then
 				return result
 			end
 
-			-- the first value of a selection, or `default` when it is empty
 			local function firstOr(value, default)
 				if type(value) == "table" then
 					value = value[1]
@@ -22416,7 +20849,6 @@ if not getgenv().AlreadyLoad then
 				return value
 			end
 
-			-- the base options plus the extra selections that are not already in it
 			local function mergeOptions(base, extra)
 				local merged = {}
 				base = base or {}
@@ -22441,7 +20873,6 @@ if not getgenv().AlreadyLoad then
 			do
 				local inBattleRoyale = game.PlaceId == 11424731604
 
-				-- a stand-in tab that swallows every call (used for tabs this place does not have)
 				local function deadTab()
 					local dead = { TensenDead = true }
 
@@ -22517,7 +20948,6 @@ if not getgenv().AlreadyLoad then
 				if type(index) == "table" and not index.TensenDescPatched then
 					index.TensenDescPatched = true
 
-					-- adds a description label under a UI element
 					local function createTextLabel(parent, text, y, textColor)
 						local tensenDesc = Instance.new("TextLabel")
 						tensenDesc.Name = "TensenDesc"
@@ -22645,7 +21075,7 @@ if not getgenv().AlreadyLoad then
 					Options = weaponTypes or { "Melee" },
 					Default = firstOr(getgenv().WeaponType, "Melee"),
 					Flag = "WeaponTypeDrop",
-					-- weapon type dropdown: sets the farm and boss weapon types
+
 					Callback = function(choice)
 						local weaponType = if type(choice) == "table" then choice[1] else choice
 
@@ -22707,10 +21137,6 @@ if not getgenv().AlreadyLoad then
 			end
 
 			local statusRows = {}
-
-			-- ----------------------------------------------------------------
-			-- 4.6 Hub / Farm tab
-			-- ----------------------------------------------------------------
 
 			local function addStatus(tab, statusKey)
 				if type(tab) == "table" and rawget(tab, "TensenDead") then
@@ -22830,7 +21256,7 @@ Private server travel needs teleport queue support]],
 				Farm:AddButton({
 					Name = "Check Nearby NPCs",
 					Description = "Fill the list with the NPCs close to you",
-					-- refresh button: fills the NPC dropdown with nearby NPC names
+
 					Callback = function()
 						local nearbyNPCNames = getgenv().NearbyNPCNames and getgenv().NearbyNPCNames() or {}
 
@@ -22994,7 +21420,6 @@ Private server travel needs teleport queue support]],
 					FeintRetry = "Delay between feints",
 				}
 
-				-- adds a boss tab's controls (status line, fight toggles and sliders)
 				local function addBossControls(tab, boss, bossName, defaultOffset)
 					if type(tab) == "table" and rawget(tab, "TensenDead") then
 						return
@@ -23002,7 +21427,6 @@ Private server travel needs teleport queue support]],
 
 					bossStatus[boss] = tab:AddParagraph({ Title = "Status", Text = "off" })
 
-					-- adds a toggle bound to getgenv()[boss .. suffix]
 					local function addBossToggle(label, suffix, description, default)
 						local setting = boss .. suffix
 
@@ -23017,7 +21441,6 @@ Private server travel needs teleport queue support]],
 							Flag = "Boss_" .. setting,
 						}
 
-						-- stores the toggle value and autosaves
 						local function callback(enabled)
 							getgenv()[setting] = enabled
 
@@ -23028,7 +21451,6 @@ Private server travel needs teleport queue support]],
 						tab:AddToggle(opts)
 					end
 
-					-- adds a slider bound to getgenv()[boss .. suffix] (UI value = setting * scale)
 					local function addBossSlider(label, suffix, min, max, default, unit, scale)
 						if not scale then
 							return
@@ -23136,7 +21558,7 @@ Private server travel needs teleport queue support]],
 					Description = "Whole Cake dungeon then Katakuri then loop",
 					Default = getgenv().AutoBigMomKatakuri or false,
 					Flag = "AutoBigMomKatakuriToggle",
-					-- Big Mom + Katakuri toggle: starts or stops the module in full mode
+
 					Callback = function(enabled)
 						getgenv().AutoBigMomKatakuri = enabled
 
@@ -23162,7 +21584,7 @@ Private server travel needs teleport queue support]],
 					Description = "Whole Cake dungeon only then main menu",
 					Default = getgenv().AutoBigMomOnly or false,
 					Flag = "AutoBigMomOnlyToggle",
-					-- Big Mom only toggle: starts or stops the module in Big Mom only mode
+
 					Callback = function(autoBigMom)
 						getgenv().AutoBigMomOnly = autoBigMom
 
@@ -23190,10 +21612,6 @@ Private server travel needs teleport queue support]],
 			})
 			local statusParagraph = BigMama:AddParagraph({ Title = "Status", Text = "off" })
 
-			-- ----------------------------------------------------------------
-			-- 4.7 Hub / boss tabs (Juzo, Mihawk, Roger, Big Mama)
-			-- ----------------------------------------------------------------
-
 			task.spawn(function()
 				while task.wait(0.5) do
 					local bigMomRunning = getgenv().BigMomRunning and getgenv().BigMomRunning()
@@ -23206,7 +21624,6 @@ Private server travel needs teleport queue support]],
 				end
 			end)
 
-			-- adds a Big Mama tab toggle bound to getgenv()[setting] (it never autosaves, see the callback)
 			local function addBigMomToggle(label, setting, description, default)
 				local current = getgenv()[setting]
 
@@ -23221,7 +21638,6 @@ Private server travel needs teleport queue support]],
 				opts.Callback = function(enabled)
 					getgenv()[setting] = enabled
 
-					-- the dump's key check here always fails, so these toggles never autosave
 				end
 
 				tab:AddToggle(opts)
@@ -23242,7 +21658,6 @@ Private server travel needs teleport queue support]],
 					FeintRetry = "Delay between feints",
 				}
 
-				-- adds a Big Mama tab slider bound to getgenv()[setting] (UI value = setting * scale)
 				local function addBigMomSlider(label, setting, min, max, default, unit, scale, onChange)
 					scale = scale or 1
 					local num = tonumber(getgenv()[setting])
@@ -23351,10 +21766,6 @@ Private server travel needs teleport queue support]],
 				task.spawn(getgenv().StartBigMom, true)
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.8 Hub / Stats tab
-			-- ----------------------------------------------------------------
-
 			Stats:AddSection("Settings")
 
 			Stats:AddToggle({
@@ -23461,10 +21872,6 @@ Private server travel needs teleport queue support]],
 					autosave()
 				end,
 			})
-
-			-- ----------------------------------------------------------------
-			-- 4.9 Hub / Fishing, Sell, Craft and Store Fruit tabs
-			-- ----------------------------------------------------------------
 
 			Fishing:AddSection("Merchant")
 			addStatus(Fishing, "Merchant")
@@ -23748,10 +22155,6 @@ Private server travel needs teleport queue support]],
 				Callback = saveTo("PingEveryone"),
 			})
 
-			-- ----------------------------------------------------------------
-			-- 4.10 Hub / Shop, Teleport, Tween, Server and Trade tabs
-			-- ----------------------------------------------------------------
-
 			Shop:AddSection("Settings")
 
 			Shop:AddButton({
@@ -23819,7 +22222,7 @@ Private server travel needs teleport queue support]],
 				Searchable = true,
 				Flag = "IslandDropdown",
 				Callback = function(selectIsland)
-					-- the original also refreshed the config here, that part is missing, so it just stops the tween
+
 					getgenv().CurrentIsland = keepSinglePick(selectIsland, getgenv().CurrentIsland, islandList)
 
 					if refreshIslands then
@@ -24011,10 +22414,6 @@ Private server travel needs teleport queue support]],
 				end,
 			})
 
-			-- ----------------------------------------------------------------
-			-- 4.11 Hub / ESP tabs
-			-- ----------------------------------------------------------------
-
 			local function addEspToggle(tab, label, setting, description)
 				local function onToggle(enabled)
 					getgenv().ESP[setting] = enabled
@@ -24031,7 +22430,6 @@ Private server travel needs teleport queue support]],
 				})
 			end
 
-			-- adds an ESP slider bound to getgenv().ESP[setting]
 			local function addEspSlider(tab, label, setting, min, max, description, unit)
 				local opts = {
 					Name = label,
@@ -24054,7 +22452,6 @@ Private server travel needs teleport queue support]],
 				tab:AddSlider(opts)
 			end
 
-			-- adds an ESP colour picker bound to getgenv().ESP[setting]
 			local function addEspColor(tab, label, setting, description)
 				local function onColor(colour)
 					getgenv().ESPSetColor(setting, colour)
@@ -24310,7 +22707,7 @@ Private server travel needs teleport queue support]],
 				autoFarmPlayerTab:AddButton({
 					Name = "Refresh Player List",
 					Description = "Refresh living players, nearest first",
-					-- refresh button: fills the player dropdown with nearby living players
+
 					Callback = function()
 						local names = getgenv().NearbyPlayerNames()
 
@@ -24459,10 +22856,6 @@ Private server travel needs teleport queue support]],
 				})
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.12 Hub / Settings, Movement, Protection, Visuals
-			-- ----------------------------------------------------------------
-
 			Settings:AddSection("Settings")
 
 			Settings:AddToggle({
@@ -24501,7 +22894,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv().KeybindList = getgenv().KeybindList or {}
 
-			-- adds or updates a keybind in the keybind HUD list
 			getgenv().RegisterKeybind = function(name, key, state)
 				for _, entry in ipairs(getgenv().KeybindList) do
 					if entry.name == name then
@@ -24518,7 +22910,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv().FastWalkKey = getgenv().FastWalkKey or Enum.KeyCode.Y
 
-			-- turns fast walk on/off (nil flips it) and keeps the UI toggle in sync
 			getgenv().ToggleFastWalk = function(enabled)
 				local fastWalkToggleUI = getgenv().FastWalkToggleUI
 
@@ -24570,7 +22961,7 @@ Private server travel needs teleport queue support]],
 				Callback = function(fastWalkKey)
 					getgenv().FastWalkKey = fastWalkKey
 				end,
-				-- fast walk keybind: flips it and shows a notification
+
 				OnPress = function()
 					local nowOn = getgenv().ToggleFastWalk()
 
@@ -24638,7 +23029,7 @@ Private server travel needs teleport queue support]],
 				Suffix = " studs/s",
 				Default = math.floor(tonumber(getgenv().CustomJumpPower) or 0),
 				Flag = "JumpPowerSlider",
-				-- jump power slider: applies it to the humanoid right away
+
 				Callback = function(jumpPower)
 					getgenv().CustomJumpPower = jumpPower
 
@@ -24659,7 +23050,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv().FakeGeppoKey = getgenv().FakeGeppoKey or Enum.KeyCode.U
 
-			-- turns fake geppo on/off (nil flips it) and keeps the UI toggle in sync
 			getgenv().ToggleFakeGeppo = function(enabled)
 				local fakeGeppoToggleUI = getgenv().FakeGeppoToggleUI
 
@@ -24707,7 +23097,7 @@ Private server travel needs teleport queue support]],
 				Callback = function(infiniteJumpKey)
 					getgenv().FakeGeppoKey = infiniteJumpKey
 				end,
-				-- infinite jump keybind: flips fake geppo and shows a notification
+
 				OnPress = function()
 					local nowOn = getgenv().ToggleFakeGeppo()
 
@@ -24752,7 +23142,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv().NoclipKey = getgenv().NoclipKey or Enum.KeyCode.N
 
-			-- turns noclip on/off (nil flips it) and keeps the UI toggle in sync
 			getgenv().ToggleNoclip = function(enabled)
 				local noclipToggleUI = getgenv().NoclipToggleUI
 
@@ -24888,7 +23277,7 @@ Private server travel needs teleport queue support]],
 				Description = "Simplify map textures for better FPS. Turns FPS Boost on with it",
 				Default = getgenv().FPSBoostTextures or false,
 				Flag = "FPSBoostTexturesToggle",
-				-- texture stripping needs the FPS boost, so turning it on turns the boost on too
+
 				Callback = function(enabled)
 					getgenv().FPSBoostTextures = enabled
 
@@ -24916,7 +23305,7 @@ Private server travel needs teleport queue support]],
 				Description = "Use the FPS Cap slider as your frame rate limit",
 				Default = getgenv().FPSCapOn == true,
 				Flag = "FPSCapToggle",
-				-- custom FPS cap toggle (warns when the executor cannot set it)
+
 				Callback = function(customFpsCap)
 					getgenv().FPSCapOn = customFpsCap
 
@@ -24998,7 +23387,7 @@ Private server travel needs teleport queue support]],
 				Description = "Prevent being kicked for being idle",
 				Default = getgenv().AntiAFK or false,
 				Flag = "AntiAFKToggle",
-				-- anti-AFK: answers the idle kick by faking input
+
 				Callback = function(antiAfk)
 					getgenv().AntiAFK = antiAfk
 
@@ -25138,7 +23527,6 @@ Private server travel needs teleport queue support]],
 				Callback = saveTo("CustomDash"),
 			})
 
-			-- names of the swords that have an air-dash effect, read from the game modules
 			getgenv().scanAirDashFX = function()
 				local swordNames = {}
 				local seen = {}
@@ -25178,7 +23566,7 @@ Private server travel needs teleport queue support]],
 			Movement:AddButton({
 				Name = "Refresh Dash Effects",
 				Description = "Re-scan the game for dash effects",
-				-- rescans the air-dash effects and refreshes the dropdown
+
 				Callback = function()
 					local airDashFX = getgenv().scanAirDashFX()
 
@@ -25325,7 +23713,7 @@ Private server travel needs teleport queue support]],
 				Default = tostring(getgenv().StreamerMaskMe or "discord.gg/tensenhub"),
 				Placeholder = "discord.gg/tensenhub",
 				Flag = "StreamerMaskMeInput",
-				-- streamer mode: the name shown instead of ours
+
 				Callback = function(myNameShowsAs)
 					local shownName = tostring(myNameShowsAs or "")
 					getgenv().StreamerMaskMe = shownName ~= "" and shownName ~= "You" and shownName
@@ -25345,7 +23733,7 @@ Private server travel needs teleport queue support]],
 				Default = tostring(getgenv().StreamerMaskOther or "discord.gg/tensenhub"),
 				Placeholder = "discord.gg/tensenhub",
 				Flag = "StreamerMaskOtherInput",
-				-- streamer mode: the name shown instead of other players'
+
 				Callback = function(othersShowAs)
 					local othersName = tostring(othersShowAs or "")
 					getgenv().StreamerMaskOther = othersName ~= "" and othersName ~= "Player" and othersName
@@ -25381,7 +23769,7 @@ Private server travel needs teleport queue support]],
 				Default = tostring(getgenv().StreamerMaskUserId or "kissmyass"),
 				Placeholder = "kissmyass",
 				Flag = "StreamerMaskUserIdInput",
-				-- streamer mode: the user id shown instead of ours
+
 				Callback = function(userIdShowsAs)
 					local shownUserId = tostring(userIdShowsAs or "")
 					getgenv().StreamerMaskUserId = shownUserId ~= "" and shownUserId or "kissmyass"
@@ -25420,7 +23808,7 @@ Private server travel needs teleport queue support]],
 				Description = "Remove world fog completely",
 				Default = getgenv().NoFog or false,
 				Flag = "NoFogToggle",
-				-- no fog: pushes the fog away (and restores it when turned off)
+
 				Callback = function(noFog)
 					getgenv().NoFog = noFog
 					local Lighting = game:GetService("Lighting")
@@ -25444,7 +23832,7 @@ Private server travel needs teleport queue support]],
 				Description = "Remove dark areas and make everything fully lit",
 				Default = getgenv().Fullbright or false,
 				Flag = "FullbrightToggle",
-				-- fullbright: brightens the lighting (and restores it when turned off)
+
 				Callback = function(fullbright)
 					getgenv().Fullbright = fullbright
 					local Lighting = game:GetService("Lighting")
@@ -25504,7 +23892,7 @@ Private server travel needs teleport queue support]],
 				Description = "Remove the maximum camera zoom distance",
 				Default = getgenv().NoZoomCap or false,
 				Flag = "NoZoomCapToggle",
-				-- removes the camera zoom limit
+
 				Callback = function(noZoomCap)
 					getgenv().NoZoomCap = noZoomCap
 
@@ -25528,7 +23916,7 @@ Private server travel needs teleport queue support]],
 				Description = "Lock the world clock to the time set below",
 				Default = getgenv().CustomTimeEnabled or false,
 				Flag = "CustomTimeToggle",
-				-- custom time of day on/off
+
 				Callback = function(customTime)
 					getgenv().CustomTimeEnabled = customTime
 
@@ -25549,7 +23937,7 @@ Private server travel needs teleport queue support]],
 				Max = 24,
 				Default = math.floor(tonumber(getgenv().CustomTimeOfDay) or 14),
 				Flag = "TimeOfDaySlider",
-				-- custom time of day value
+
 				Callback = function(timeOfDay)
 					getgenv().CustomTimeOfDay = timeOfDay
 
@@ -25572,7 +23960,7 @@ Private server travel needs teleport queue support]],
 			end)
 
 			do
-				-- the config name saved in autoload.txt, or nil
+
 				local function readAutoload()
 					local ok, result = pcall(function()
 						if isfile("Tensen Hub/Configs/autoload.txt") then
@@ -25600,7 +23988,6 @@ Private server travel needs teleport queue support]],
 
 				getgenv().AutoSaveQueued = false
 
-				-- saves the config shortly after a change (several changes are saved together)
 				queueAutoSave = function()
 					if getgenv().AutoSave == false then
 						return
@@ -25625,7 +24012,6 @@ Private server travel needs teleport queue support]],
 					getgenv().AutoLoad = true
 				end
 
-				-- the saved config names, sorted
 				local function getConfigs()
 					local configs = tensenUILib:ListConfigs()
 					table.sort(configs)
@@ -25642,7 +24028,6 @@ Private server travel needs teleport queue support]],
 				local configDropdown = nil
 				local autoloadParagraph = nil
 
-				-- refreshes the config dropdown
 				local function refreshConfigs()
 					local configs = getConfigs()
 
@@ -25702,7 +24087,7 @@ Private server travel needs teleport queue support]],
 					Name = "Save Config",
 					Description = "Save current settings",
 					Primary = true,
-					-- saves the current settings as a config (typed name, else the selected one)
+
 					Callback = function()
 						local configName = typed ~= "" and typed or selectedConfig
 
@@ -25729,14 +24114,14 @@ Private server travel needs teleport queue support]],
 				Configs:AddButton({
 					Name = "Load Config",
 					Description = "Load the selected config",
-					-- load config button: does nothing (the dump's callback returns right away)
+
 					Callback = function() end,
 				})
 
 				Configs:AddButton({
 					Name = "Delete Config",
 					Description = "Delete the selected config",
-					-- marks the selected config to load automatically next time
+
 					Callback = function()
 						if not selectedConfig then
 							notify("Config", "Pick a config first", "warning")
@@ -25773,14 +24158,14 @@ Private server travel needs teleport queue support]],
 				Configs:AddButton({
 					Name = "Set As Autoload",
 					Description = "Load this config on startup",
-					-- delete config button
+
 					Callback = function()
 						if not selectedConfig then
 							notify("Config", "Pick a config first", "warning")
 							return
 						end
 
-						local ok = pcall(getgenv().__TensenWF, "Tensen Hub/Configs/autoload.txt", selectedConfig)
+						local ok = pcall(writefile, "Tensen Hub/Configs/autoload.txt", selectedConfig)
 						refreshAutoload()
 						notify(
 							"Config",
@@ -25805,7 +24190,7 @@ Private server travel needs teleport queue support]],
 					Description = "Automatically keep your settings saved to " .. defaultConfig,
 					Default = getgenv().AutoSave ~= false,
 					Flag = "AutoSaveToggle",
-					-- auto save toggle
+
 					Callback = function(autoSave)
 						getgenv().AutoSave = autoSave
 
@@ -25897,7 +24282,6 @@ Private server travel needs teleport queue support]],
 				localPlayer:WaitForChild("PlayerGui")
 				local playerGui = localPlayer:WaitForChild("PlayerGui")
 
-				-- joins a private server by code through the game's own join menu
 				local function joinPrivateServer(privateServerCode, name)
 					task.spawn(function()
 						pcall(function()
@@ -25960,7 +24344,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- travels to the Second Sea (through the private server when one is set up)
 				getgenv().KaitunTravelSecondSea = function()
 					local autoJoin = getgenv().AutoJoinPrivateServer == true
 						or type(game.PrivateServerId) == "string" and game.PrivateServerId ~= ""
@@ -26058,7 +24441,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- hides a GUI (disables a ScreenGui, else makes it invisible)
 				local function hideGui(instance)
 					if not instance then
 						return
@@ -26131,7 +24513,6 @@ Private server travel needs teleport queue support]],
 					getgenv().EnableVisualRaycast = false
 				end
 
-				-- debug ray drawing (broken in the dump, see inside)
 				local function visualizeRay(_from, _to, duration)
 					if not getgenv().EnableVisualRaycast then
 						return
@@ -26142,7 +24523,7 @@ Private server travel needs teleport queue support]],
 					part.CanCollide = false
 					part.CanQuery = false
 					part.CastShadow = false
-					-- broken in the dump: Material = nil throws, so this never drew anything
+
 					part.Material = nil
 				end
 
@@ -26150,7 +24531,6 @@ Private server travel needs teleport queue support]],
 				local climbController = nil
 				local checked = {}
 
-				-- true when the climb controller found belongs to our character
 				local function climbControllerIsOurs(instances)
 					local character = localPlayer.Character
 
@@ -26179,7 +24559,7 @@ Private server travel needs teleport queue support]],
 					local now = os.clock()
 
 					while task.wait(0.25) do
-						local gcObjects = getgenv().__TensenGC(true)
+						local gcObjects = getgc(true)
 						local deadline = os.clock() + 0.002
 
 						for i = 1, #gcObjects do
@@ -26234,7 +24614,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- makes the character let go of whatever it is climbing
 				getgenv().StopClimbing = function()
 					pcall(function()
 						if not climbController then
@@ -26347,7 +24726,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- true (with the climbing object) while the character is climbing
 				getgenv().ClimbingNow = function()
 					local controller = climbController
 					local climbingObject = climbController
@@ -26365,7 +24743,6 @@ Private server travel needs teleport queue support]],
 					return rawget(climbingObject, "Enabled") == true, climbingObject
 				end
 
-				-- true when the player owns Geppo (from the skills in their stats)
 				hasGeppo = function()
 					local playerStats = ReplicatedStorage:FindFirstChild("Stats" .. game.Players.LocalPlayer.Name)
 
@@ -26422,7 +24799,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- fires the dash stamina remote when a dash is ready
 				getgenv().FireDashStam = function(reason)
 					if not dashReady() then
 						return
@@ -26442,7 +24818,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- dashes through the game's stamina-free path when a dash is ready
 				getgenv().BypassStamina = function()
 					if not dashReady() then
 						return
@@ -26523,7 +24898,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end)
 
-				-- true when the server shows the local character as blocking
 				local function localPlayerIsBlocking()
 					local character = localPlayer.Character
 
@@ -26554,7 +24928,6 @@ Private server travel needs teleport queue support]],
 				getgenv().BlockConfirms = 0
 				getgenv().LogBlocking = getgenv().LogBlocking == true
 
-				-- true when the block remote's return value proves the block registered
 				local function blockReturnConfirms(response)
 					if getgenv().BlockTrustReturn == false then
 						return false
@@ -26573,7 +24946,6 @@ Private server travel needs teleport queue support]],
 
 				getgenv().blockReturnConfirms = blockReturnConfirms
 
-				-- true (with how) when the block is confirmed (flag up, or a recent confirming return)
 				local function blockConfirmed()
 					if localPlayerIsBlocking() then
 						return true, "the Blocking flag is up"
@@ -26588,7 +24960,6 @@ Private server travel needs teleport queue support]],
 
 				getgenv().blockConfirmed = blockConfirmed
 
-				-- sends the block remote (Melee) and counts whether the server confirmed it
 				local function doBlock()
 					getgenv().BlockSends = (getgenv().BlockSends or 0) + 1
 
@@ -26623,7 +24994,6 @@ Private server travel needs teleport queue support]],
 					return blockOk and blockResponse or nil
 				end
 
-				-- sends the unblock remote (Melee); returns its result
 				local function doUnblock()
 					local unblockArgs = { false, "Melee", false }
 					getgenv().BlockConfirmedAt = 0
@@ -26640,7 +25010,6 @@ Private server travel needs teleport queue support]],
 				getgenv().NoAttackWhileBlocking = getgenv().NoAttackWhileBlocking ~= false
 				getgenv().AttacksSkippedBlocking = 0
 
-				-- true when attacks must wait because we are blocking (counts the skipped ones)
 				getgenv().blockingHoldsAttack = function()
 					if getgenv().NoAttackWhileBlocking == false then
 						return false
@@ -26707,7 +25076,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- report of the farm and boss hit delays
 				getgenv().HitDelayInfo = function()
 					local report = string.format(
 						"[HitDelay] farm %.2fs -> %.3fs | boss %.2fs -> %.3fs\n  jitter +%.3fs | ping %s (not used in the delay) | dynamic %s",
@@ -26723,7 +25091,6 @@ Private server travel needs teleport queue support]],
 					return report
 				end
 
-				-- fires Geppo (or the stamina skill) at a CFrame to keep the air walk going
 				getgenv().TriggerGeppoOrStam = function(reason)
 					local localPlayer = game.Players.LocalPlayer
 					local character = localPlayer.Character or character
@@ -26783,10 +25150,6 @@ Private server travel needs teleport queue support]],
 			getgenv().KeepAliveOnlyWhileTweening = getgenv().KeepAliveOnlyWhileTweening ~= false
 			getgenv().SkyWalkFires = 0
 			getgenv().StamFires = 0
-
-			-- ----------------------------------------------------------------
-			-- 4.13 Hub / keep-alive, face-mouse and aim stance
-			-- ----------------------------------------------------------------
 
 			local function keepAliveAlways()
 				if getgenv().KeepAliveOnlyWhileTweening == false then
@@ -26885,7 +25248,6 @@ Private server travel needs teleport queue support]],
 			getgenv().SprintRate = getgenv().SprintRate or 1
 			getgenv().SprintAnimId = getgenv().SprintAnimId or "rbxassetid://15382065457"
 
-			-- true when movement signals should be sent (a farm is running and we are alive)
 			getgenv().MoveSignalsWanted = function()
 				if getgenv().MoveSignals == false then
 					return false
@@ -26985,7 +25347,6 @@ Private server travel needs teleport queue support]],
 				return getgenv().AutoJuzoBoss == true or getgenv().JuzoFighting == true
 			end
 
-			-- fires Geppo to lift the character a bit; true when it did
 			getgenv().geppoLift = function()
 				local character = localPlayer.Character
 				local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -27003,7 +25364,6 @@ Private server travel needs teleport queue support]],
 				return true
 			end
 
-			-- records a facing-mouse on/off request (the dump never fires the remote); true when accepted
 			getgenv().ToggleFaceMouse = function(faceMouseState, force)
 				if faceMouseState == true and getgenv().faceMouseBanned() then
 					getgenv().FaceMouseBlocked = (getgenv().FaceMouseBlocked or 0) + 1
@@ -27027,7 +25387,6 @@ Private server travel needs teleport queue support]],
 				return true
 			end
 
-			-- the character's speed bypass attribute, nil when not set
 			getgenv().yBypassValue = function()
 				local character = localPlayer and localPlayer.Character
 
@@ -27048,7 +25407,6 @@ Private server travel needs teleport queue support]],
 				return attribute
 			end
 
-			-- the character's facing-mouse attribute, nil when not set
 			getgenv().facingMouseNow = function()
 				local character = localPlayer and localPlayer.Character
 
@@ -27075,8 +25433,6 @@ Private server travel needs teleport queue support]],
 			genvRef.FaceMouseConfirmTimeout = faceMouseConfirmTimeout
 			getgenv().FaceMouseRetries = getgenv().FaceMouseRetries or 3
 
-			-- sets facing-mouse and retries until the server confirms it; returns whether it did and the
-			-- tries
 			getgenv().SetFaceMouse = function(faceMouseState, opts)
 				opts = opts or {}
 				local tries = (opts.Retries or getgenv().FaceMouseRetries) or 3
@@ -27147,7 +25503,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv()
 
-			-- sends the aim-stance remote, at most once per FaceMouseGap seconds
 			local function fireAimStanceRemote(aimStanceRemoteState)
 				if getgenv().AimStanceRemoteState == aimStanceRemoteState then
 					return
@@ -27175,7 +25530,6 @@ Private server travel needs teleport queue support]],
 
 			getgenv()
 
-			-- turns facing-mouse on/off through the game's own module, else the remote
 			local function sendFaceMouse(faceMouse)
 				if faceMouse and getgenv().faceMouseBanned() then
 					faceMouse = false
@@ -27209,21 +25563,13 @@ Private server travel needs teleport queue support]],
 
 			getgenv().sendFaceMouse = sendFaceMouse
 
-			-- ----------------------------------------------------------------
-			-- 4.14 Hub / functions rebuilt from the other dumps
-			-- ----------------------------------------------------------------
-
-			-- functions the hub calls that live outside the dumped part, rebuilt from the other dumps
 			do
-				-- BossStatusText(boss): status line for the Juzo / Mihawk / Roger tabs
 
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- the boss farm loop sets these in the original, it isn't here so they stay false
 				local rogerDone = false
 				local mihawkDone = false
 
-				-- roger: every 5400s, window is the first 900s (server clock is +3h)
 				local function rogerSchedule()
 					local utc = os.date("!*t")
 					local intoCycle = ((utc.hour + 3) % 24 * 3600 + utc.min * 60 + utc.sec) % 5400
@@ -27236,7 +25582,6 @@ Private server travel needs teleport queue support]],
 					return 5400 - intoCycle, intoCycle, false
 				end
 
-				-- mihawk: first 900s of every odd hour (+3h)
 				local function mihawkSchedule()
 					local utc = os.date("!*t")
 					local hour = (utc.hour + 3) % 24
@@ -27255,7 +25600,6 @@ Private server travel needs teleport queue support]],
 					return 3600 - seconds, seconds, false
 				end
 
-				-- roger or mihawk window open, or opening within 180s
 				local function umiBossComingUp()
 					if game.PlaceId ~= 7465136166 then
 						return false
@@ -27270,13 +25614,11 @@ Private server travel needs teleport queue support]],
 						or rogerPending and (rogerWait <= 180 or rogerOpen)
 				end
 
-				-- m:ss
 				local function clock(seconds)
 					local total = math.max(0, math.floor(seconds))
 					return string.format("%d:%02d", math.floor(total / 60), total % 60)
 				end
 
-				-- status line shown on a boss tab (what the boss farm is doing or why it waits)
 				getgenv().BossStatusText = function(boss)
 					if
 						not (
@@ -27315,7 +25657,6 @@ Private server travel needs teleport queue support]],
 						and (bossModel:FindFirstChild("HumanoidRootPart") or bossModel.PrimaryPart)
 					local bossAlive = bossHumanoid and bossRoot and bossHumanoid.Health > 0
 
-					-- "fighting ..." line
 					local function fightingLine()
 						local studs = rootPart and (rootPart.Position - bossRoot.Position).Magnitude or -1
 						local blocking = getgenv().bossTargetBlocking and getgenv().bossTargetBlocking(bossModel)
@@ -27416,9 +25757,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- ESPIsTeammate
 			do
-				-- ESPIsTeammate(player): party, name list, same team, same crew, same faction (cached 2s)
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -27426,12 +25765,8 @@ Private server travel needs teleport queue support]],
 
 				local resultCache = setmetatable({}, { __mode = "k" })
 
-				-- the dump checks a flag here that's never defined, treated as always on
-
-				-- party member names (party gui + health bars), cached 1s
 				local partyCache = { at = 0, set = {} }
 
-				-- names of the players in our party (from the party circles), cached for a second
 				local function getPartySet()
 					if tick() - partyCache.at < 1 then
 						return partyCache.set
@@ -27470,11 +25805,9 @@ Private server travel needs teleport queue support]],
 					return set
 				end
 
-				-- names from the "Teammate Names" box, rebuilt when the text changes
 				local lastTeamNames = nil
 				local teamNameSet = {}
 
-				-- set of team names typed in the ESP settings (rebuilt when the text changes)
 				local function getTeamNameSet()
 					local text = tostring(getgenv().ESP.PlayerTeamNames or "")
 
@@ -27494,10 +25827,8 @@ Private server travel needs teleport queue support]],
 					return teamNameSet
 				end
 
-				-- real team name or nil (lobby / queue / default teams don't count)
 				local ignoredTeamNames = { Teleporting = true, Players = true, Waiting = true }
 
-				-- our team name, or nil when there are no real teams
 				local function getTeamName(player)
 					local team = player.Team
 
@@ -27523,7 +25854,6 @@ Private server travel needs teleport queue support]],
 						return name
 					end
 
-					-- queue teams count as no team
 					return nil
 				end
 
@@ -27531,7 +25861,6 @@ Private server travel needs teleport queue support]],
 					return ReplicatedStorage:FindFirstChild("Stats" .. player.Name)
 				end
 
-				-- a string value from a player's stats folder, or nil
 				local function getStatString(player, name)
 					local folder = getStatsFolder(player)
 					local stats = folder and folder:FindFirstChild("Stats")
@@ -27552,7 +25881,6 @@ Private server travel needs teleport queue support]],
 					return result
 				end
 
-				-- true when the player counts as a teammate for the ESP (team, party, names), cached briefly
 				getgenv().ESPIsTeammate = function(player)
 					local cached = resultCache[player]
 
@@ -27607,9 +25935,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- EnableFastWalk
 			do
-				-- EnableFastWalk(walkSpeed)
 
 				local Players = game:GetService("Players")
 				local RunService = game:GetService("RunService")
@@ -27617,7 +25943,6 @@ Private server travel needs teleport queue support]],
 
 				local fastWalkBound = false
 
-				-- turns off the game's own connections on a signal (best guess at what the original called)
 				local function disableGameConnections(signal)
 					local disabled = {}
 					local getCons = getconnections or get_signal_cons
@@ -27643,7 +25968,6 @@ Private server travel needs teleport queue support]],
 					return disabled
 				end
 
-				-- turns fast walk on/off by keeping WalkSpeed pinned every frame
 				getgenv().EnableFastWalk = function(walkSpeed)
 					getgenv().WalkSpeed = walkSpeed
 
@@ -27652,13 +25976,12 @@ Private server travel needs teleport queue support]],
 							return
 						end
 
-						-- grabs root/humanoid at bind time instead of the hub's cached ones
 						local character = localPlayer.Character
 						local rootPart = character and character:FindFirstChild("HumanoidRootPart")
 						local humanoid = character and character:FindFirstChild("Humanoid")
 
 						if not rootPart then
-							-- quiet return, the original errors here
+
 							return
 						end
 
@@ -27702,9 +26025,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- FarmStatusText
 			do
-				-- FarmStatusText(key): status line for each farm tab
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -27714,8 +26035,7 @@ Private server travel needs teleport queue support]],
 					return localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:FindFirstChild("PlayerGui")
 				end
 
-				-- the hub's tween state isn't exported, so this is a stand-in and "heading to ..." never shows
-				local tweenState = getgenv().__TensenTweenState or { Enabled = false } -- hub tween state
+				local tweenState = getgenv().__TensenTweenState or { Enabled = false }
 
 				local function characterParts()
 					local character = localPlayer.Character
@@ -27724,7 +26044,6 @@ Private server travel needs teleport queue support]],
 						character and character:FindFirstChildOfClass("Humanoid")
 				end
 
-				-- studs from the player (returns 0 with no root, that part is a guess)
 				local function distanceTo(position)
 					local _, root = characterParts()
 					if not root then
@@ -27733,7 +26052,6 @@ Private server travel needs teleport queue support]],
 					return (position - root.Position).Magnitude
 				end
 
-				-- dropdown value -> list of names
 				local function toList(value)
 					local list = {}
 
@@ -27751,13 +26069,11 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- m:ss
 				local function clock(seconds)
 					local total = math.max(0, math.floor(seconds))
 					return string.format("%d:%02d", math.floor(total / 60), total % 60)
 				end
 
-				-- reads the Peli label on the hud
 				local function getPeli()
 					local gui = playerGui()
 					local hud = gui and gui:FindFirstChild("HUD")
@@ -27773,19 +26089,15 @@ Private server travel needs teleport queue support]],
 					return tonumber(digits) or 0
 				end
 
-				-- traveling merchant marker, nil when he's not out
 				local function getMerchantMarker()
 					local compassGuider = ReplicatedStorage:FindFirstChild("CompassGuider")
 					return compassGuider and compassGuider:FindFirstChild("Traveling Merchant")
 				end
 
-				-- restock time anchor is missing from the dump, so "next restock in" is left out
-
 				local function restockSuffix()
 					return nil
 				end
 
-				-- already owns buso haki?
 				local function hasBusoHaki()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 
@@ -27861,7 +26173,6 @@ Private server travel needs teleport queue support]],
 					end
 
 					local hud = playerGui() and playerGui():FindFirstChild("HUD")
-					-- the original retries the HUD lookup on another container that couldn't be identified
 
 					if not hud then
 						return false
@@ -27887,7 +26198,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- quest panel open?
 				local function questPanelOpen()
 					local gui = playerGui()
 					local quest = gui and gui:FindFirstChild("Quest")
@@ -27895,7 +26205,6 @@ Private server travel needs teleport queue support]],
 					return main and main.Visible == true
 				end
 
-				-- nearest alive npc with that name + how many are alive (details are a guess)
 				local function findNearestAlive(name)
 					local npcs = workspace:FindFirstChild("NPCs")
 					local _, root = characterParts()
@@ -27930,7 +26239,6 @@ Private server travel needs teleport queue support]],
 					return best, bestStuds, alive
 				end
 
-				-- reach the kill aura / tween farm needs
 				local function targetRange()
 					local range = 15
 
@@ -27949,7 +26257,6 @@ Private server travel needs teleport queue support]],
 					return withPlayer
 				end
 
-				-- targets within range, nearest first
 				local function targetsWithin(distance)
 					local _, root = characterParts()
 					local parts = {}
@@ -28035,7 +26342,6 @@ Private server travel needs teleport queue support]],
 					return parts
 				end
 
-				-- selected fish that are actually in the inventory
 				local function sellableFish()
 					local inventory = ReplicatedStorage:WaitForChild("Stats" .. localPlayer.Name).Inventory
 						:WaitForChild("Inventory")
@@ -28070,9 +26376,8 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- holding or carrying a fishing rod
 				local function hasRod()
-					-- the fishing rod in a container (character or backpack), or nil
+
 					local function findRod(container)
 						if not container then
 							return nil
@@ -28089,7 +26394,6 @@ Private server travel needs teleport queue support]],
 						or findRod(localPlayer:FindFirstChild("Backpack")) ~= nil
 				end
 
-				-- within 25 studs of the fishing spot
 				local function atFishingSpot()
 					local spot = getgenv().FishingSpotCF
 
@@ -28135,7 +26439,7 @@ Private server travel needs teleport queue support]],
 						return "paused - a boss fight is on"
 					end
 
-					local level = genv.Level and genv.Level() or 0 -- uses getgenv().Level
+					local level = genv.Level and genv.Level() or 0
 					local yetiQuest = genv.haki and placeId == 3978370137 and not hasBusoHaki()
 
 					if yetiQuest then
@@ -28147,7 +26451,6 @@ Private server travel needs teleport queue support]],
 						return "paused - Auto Haki is doing the Yeti quest"
 					end
 
-					-- the real Y threshold isn't known, uses FishmanInsideY if set, otherwise skips the check
 					local fishmanY = genv.FishmanInsideY
 
 					if placeId == 3978370137 and root and fishmanY and root.Position.Y > fishmanY then
@@ -28510,7 +26813,6 @@ Private server travel needs teleport queue support]],
 					return text
 				end
 
-				-- island teleport (Tween tab)
 				statusFns.Tween = function(genv)
 					if not genv.StartTweenIsland then
 						return "off"
@@ -28646,7 +26948,6 @@ Private server travel needs teleport queue support]],
 					)
 				end
 
-				-- status text for a farm key (from its status function), "off" when it has none
 				getgenv().FarmStatusText = function(key)
 					local fn = statusFns[key]
 
@@ -28659,11 +26960,8 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- FloorUnder
 			do
-				-- FloorUnder(position, options): first standable hit straight down, skips barriers / water / see-through parts
 
-				-- water if the part or one of its 6 parents has "ocean" / "water" in the name
 				local function isWaterPart(instance)
 					if getgenv().GroundRaySkipWater == false then
 						return false
@@ -28686,7 +26984,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- collidable, visible, not a barrier, not water
 				local function isStandable(part)
 					if not part then
 						return false
@@ -28718,7 +27015,6 @@ Private server travel needs teleport queue support]],
 					return ok and result == true
 				end
 
-				-- the floor position under a point (and the part), ignoring characters
 				getgenv().FloorUnder = function(position, options)
 					options = options or {}
 
@@ -28768,16 +27064,11 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- fruits stored this run (nothing increments it, the dump only sets it to 0)
 			getgenv().FruitsStored = getgenv().FruitsStored or 0
 
-			-- InstallNoDashStamina
 			do
-				-- InstallNoDashStamina(): __namecall hook that drops dash stamina charges
 
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-				-- shared with InstallNoGeppoStamina through getgenv so only one hook gets installed
 
 				local function log(message)
 					if getgenv().BMLog then
@@ -28795,8 +27086,7 @@ Private server travel needs teleport queue support]],
 					return events and events:FindFirstChild("Skill")
 				end
 
-				-- hub tween state isn't exported, so while this is nil every dash / geppo charge gets dropped
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
+				local tweenState = getgenv().__TensenTweenState
 
 				local function scriptIsTweening()
 					return tweenState ~= nil and tweenState.Enabled == true
@@ -28808,7 +27098,6 @@ Private server travel needs teleport queue support]],
 						and type(getnamecallmethod) == "function"
 				end
 
-				-- installs the stamina hook (shared by both Install* functions)
 				local function installStaminaHook()
 					if getgenv().__TensenStaminaHooked then
 						return true
@@ -28885,7 +27174,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- installs the no-dash-stamina hook; returns whether it is in place
 				getgenv().InstallNoDashStamina = function()
 					local installed = installStaminaHook()
 
@@ -28905,13 +27193,9 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- InstallNoGeppoStamina
 			do
-				-- InstallNoGeppoStamina(): same hook, for geppo / sky walk
 
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-				-- shared with InstallNoDashStamina through getgenv so only one hook gets installed
 
 				local function log(message)
 					if getgenv().BMLog then
@@ -28929,8 +27213,7 @@ Private server travel needs teleport queue support]],
 					return events and events:FindFirstChild("Skill")
 				end
 
-				-- hub tween state isn't exported, so while this is nil every dash / geppo charge gets dropped
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
+				local tweenState = getgenv().__TensenTweenState
 
 				local function scriptIsTweening()
 					return tweenState ~= nil and tweenState.Enabled == true
@@ -28942,7 +27225,6 @@ Private server travel needs teleport queue support]],
 						and type(getnamecallmethod) == "function"
 				end
 
-				-- installs the stamina hook (shared by both Install* functions)
 				local function installStaminaHook()
 					if getgenv().__TensenStaminaHooked then
 						return true
@@ -29019,7 +27301,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- installs the no-geppo-stamina hook; returns whether it is in place
 				getgenv().InstallNoGeppoStamina = function()
 					local installed = installStaminaHook()
 
@@ -29039,12 +27320,10 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- NearbyNPCNames
 			do
-				-- NearbyNPCNames(): npc names within NPCListRange, nearest first. needs getgenv().npcHasForceField, which nothing defines
+
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- names of nearby NPCs, closest first, without the force-fielded ones
 				getgenv().NearbyNPCNames = function()
 					local names = {}
 					local seen = {}
@@ -29090,13 +27369,11 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- NearbyPlayerNames
 			do
-				-- NearbyPlayerNames(): attackable players, nearest first. needs getgenv().PvPSkippable, which nothing defines
+
 				local Players = game:GetService("Players")
 				local localPlayer = Players.LocalPlayer
 
-				-- names of nearby players we may fight, closest first
 				getgenv().NearbyPlayerNames = function()
 					local names = {}
 					local character = localPlayer.Character
@@ -29109,7 +27386,7 @@ Private server travel needs teleport queue support]],
 					local found = {}
 
 					for _, player in ipairs(Players:GetPlayers()) do
-						-- no character check here, PvPSkippable is what keeps the local player and dead players out
+
 						if not getgenv().PvPSkippable(player) then
 							table.insert(found, {
 								name = player.Name,
@@ -29133,12 +27410,10 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- PvPSkippable
 			do
-				-- PvPSkippable(player): true for yourself, dead players, and teammates when "Skip Teammates" is on
+
 				local LocalPlayer = game:GetService("Players").LocalPlayer
 
-				-- true for players the PvP farm skips (us, dead, in a safe zone, teammates, ...)
 				getgenv().PvPSkippable = function(player)
 					if player == LocalPlayer then
 						return true
@@ -29164,9 +27439,8 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- RecordFruitTool
 			do
-				-- RecordFruitTool(toolName, stored): only the "stored" webhook part survived, the rest is missing
+
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = game:GetService("Players").LocalPlayer
 
@@ -29178,10 +27452,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- rarity lookup built once from getgenv().FruitRarity
 				local rarityByFruit = nil
 
-				-- the rarity of a fruit name (from FruitRarity), "Unknown" when not listed
 				local function fruitRarity(name)
 					if not rarityByFruit then
 						rarityByFruit = {}
@@ -29197,7 +27469,6 @@ Private server travel needs teleport queue support]],
 					return front and rarityByFruit[string.lower(front)] or "Unknown"
 				end
 
-				-- discord webhook for a stored fruit
 				local function sendFruitWebhook(shownName, name, kind)
 					if not getgenv().FruitWebhook then
 						return false
@@ -29234,7 +27505,7 @@ Private server travel needs teleport queue support]],
 						end
 
 						if not allowed then
-							-- filtered out by rarity, don't send
+
 							return false
 						end
 					end
@@ -29261,7 +27532,6 @@ Private server travel needs teleport queue support]],
 					}
 					local color = kindText == "Stored" and 65535
 
-					-- everything below only runs for "Stored", other kinds send nothing
 					if not color then
 						return nil
 					end
@@ -29335,18 +27605,15 @@ Private server travel needs teleport queue support]],
 
 				getgenv().RecordFruitTool = function(name, stored)
 					if stored then
-						-- the display name part is a guess
+
 						local shownName = getgenv().fruitFrontName and getgenv().fruitFrontName(name) or nil
 						pcall(sendFruitWebhook, shownName or name, name, "Stored")
 					end
 
-					-- unknown what the non-stored call is supposed to do
 				end
 			end
 
-			-- RefreshKeybindHud
 			do
-				-- keybind hud: defines RefreshKeybindHud and ResetKeybindHudPos, skips the build if the panel already exists
 
 				local keybindHudBuilt = getgenv().__TensenKeybindHudModule
 
@@ -29357,7 +27624,6 @@ Private server travel needs teleport queue support]],
 					local TextService = game:GetService("TextService")
 					local LocalPlayer = Players.LocalPlayer
 
-					-- default colours, themes override them
 					local palette = {
 						CardBg = Color3.fromRGB(24, 24, 24),
 						White = Color3.fromRGB(255, 255, 255),
@@ -29365,11 +27631,10 @@ Private server travel needs teleport queue support]],
 						TrackBg = Color3.fromRGB(43, 43, 43),
 						Accent = Color3.fromRGB(167, 200, 244),
 					}
-					-- state dot colours: on / off
+
 					local dotOnColor = Color3.fromRGB(105, 166, 124)
 					local dotOffColor = Color3.fromRGB(90, 90, 96)
 
-					-- row layout (19 vs 22 might be swapped, not sure from the dump)
 					local ROW_PITCH = 19
 					local PAD = 12
 					local ROW_TOP = 22
@@ -29381,10 +27646,8 @@ Private server travel needs teleport queue support]],
 					getgenv().KeybindHudLocked = getgenv().KeybindHudLocked == true
 					getgenv().KeybindList = getgenv().KeybindList or {}
 
-					-- key display names table is missing, raw KeyCode names are shown
 					local keyDisplayNames = {}
 
-					-- display name of a key for the keybind HUD
 					local function keyName(keyCode)
 						if typeof(keyCode) ~= "EnumItem" then
 							return "None"
@@ -29399,7 +27662,6 @@ Private server travel needs teleport queue support]],
 						return keyDisplayNames[name] or name
 					end
 
-					-- saved panel position
 					local function getKeybindHudPos()
 						if getgenv().KeybindHudPos then
 							return getgenv().KeybindHudPos
@@ -29420,7 +27682,6 @@ Private server travel needs teleport queue support]],
 						return getgenv().KeybindHudPos
 					end
 
-					-- saves the keybind HUD position to a file
 					local function saveKeybindHudPos(x, y)
 						getgenv().KeybindHudPos = { X = math.floor(x), Y = math.floor(y) }
 
@@ -29433,7 +27694,6 @@ Private server travel needs teleport queue support]],
 						end)
 					end
 
-					-- gui
 					local hui = nil
 
 					pcall(function()
@@ -29464,7 +27724,6 @@ Private server travel needs teleport queue support]],
 
 					getgenv().__TensenKeybindHudModule = screenGui
 
-					-- creates an instance and sets its properties (Parent last)
 					local function create(className, props)
 						local object = Instance.new(className)
 
@@ -29503,7 +27762,6 @@ Private server travel needs teleport queue support]],
 					})
 					corner(panel, 6)
 
-					-- the three below get recoloured on every refresh
 					local stroke = create(
 						"UIStroke",
 						{ Color = palette.Accent, Transparency = 0.75, Thickness = 1, Parent = panel }
@@ -29531,10 +27789,8 @@ Private server travel needs teleport queue support]],
 						Parent = panel,
 					})
 
-					-- one row per registered keybind: key chip, name, state dot
 					local rows = {}
 
-					-- the keybind HUD row for an index, created on first use
 					local function getRow(index)
 						local existing = rows[index]
 
@@ -29600,7 +27856,6 @@ Private server travel needs teleport queue support]],
 						return row
 					end
 
-					-- viewport / clamping / default position
 					local function getViewport()
 						local absoluteSize = screenGui.AbsoluteSize
 
@@ -29617,7 +27872,6 @@ Private server travel needs teleport queue support]],
 						return Vector2.new(50496, 49744)
 					end
 
-					-- keeps the keybind HUD panel inside the screen
 					local function clampPanel()
 						local viewport = getViewport()
 						local absoluteSize = panel.AbsoluteSize
@@ -29656,7 +27910,6 @@ Private server travel needs teleport queue support]],
 						panel.Position = UDim2.fromOffset(x, y)
 					end
 
-					-- refresh
 					local function refresh()
 						local keybindList = getgenv().KeybindList or {}
 
@@ -29733,10 +27986,8 @@ Private server travel needs teleport queue support]],
 							row.name.Size = UDim2.new(1, -(widestKey + 8 + 0), 1, 0)
 						end
 
-						-- the rest of refresh (resizing the panel) was lost, the panel stays 150x60
 					end
 
-					-- true when a key is bound to one of the keybinds
 					local function isBoundKey(keyCode)
 						for _, bind in ipairs(getgenv().KeybindList or {}) do
 							local ok, result = pcall(bind.key)
@@ -29749,7 +28000,6 @@ Private server travel needs teleport queue support]],
 						return false
 					end
 
-					-- dragging
 					local dragging = false
 					local dragStart = nil
 					local panelStart = nil
@@ -29799,7 +28049,6 @@ Private server travel needs teleport queue support]],
 						return pcall(refresh)
 					end
 
-					-- refresh after a bound key, state changes land a frame later
 					UserInputService.InputBegan:Connect(function(input, gameProcessed)
 						if gameProcessed then
 							return
@@ -29830,7 +28079,6 @@ Private server travel needs teleport queue support]],
 
 					pcall(refresh)
 
-					-- refresh loop, spawned so loading doesn't block
 					task.spawn(function()
 						while task.wait(0.25) do
 							pcall(refresh)
@@ -29839,16 +28087,13 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- RefreshNoScreenShake
 			do
-				-- RefreshNoScreenShake(): mutes shake remotes, hooks the game's shake functions, pins CameraOffset
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local RunService = game:GetService("RunService")
 				local localPlayer = Players.LocalPlayer
 
-				-- state
 				local applied = false
 				local shakeConnection = nil
 				local mutedConnections = {}
@@ -29861,7 +28106,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- the game's screen shake remotes
 				local function getShakeRemotes()
 					local children = {}
 					local events = ReplicatedStorage:FindFirstChild("Events")
@@ -29881,7 +28125,6 @@ Private server travel needs teleport queue support]],
 					return children
 				end
 
-				-- filter for the game's own connections (exact test is a guess)
 				local function isGameConnection(connection)
 					local callback = connection.Function
 
@@ -29895,7 +28138,6 @@ Private server travel needs teleport queue support]],
 					return isLua and not isExecutor
 				end
 
-				-- returns how many connections got muted
 				local function muteShakeRemotes()
 					if type(getconnections) ~= "function" then
 						return 0
@@ -29922,7 +28164,6 @@ Private server travel needs teleport queue support]],
 					return count
 				end
 
-				-- the game's client shake functions
 				local function collectShakeFunctions()
 					local functions = {}
 
@@ -29992,7 +28233,6 @@ Private server travel needs teleport queue support]],
 					return functions
 				end
 
-				-- swaps one shake function for a stub, true if it worked
 				local function hookShakeFunction(shakeFunction)
 					if type(shakeFunction) ~= "function" or hookedOriginals[shakeFunction] then
 						return false
@@ -30020,7 +28260,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- keeps Humanoid.CameraOffset at zero
 				local function pinCameraOffset()
 					if getgenv().NoScreenShake ~= true then
 						return
@@ -30034,7 +28273,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- returns (muted listeners, hooked functions)
 				local function applyNoShake()
 					if applied then
 						return muteShakeRemotes(), 0
@@ -30076,7 +28314,6 @@ Private server travel needs teleport queue support]],
 					return muted, hooked
 				end
 
-				-- hands the shake functions back, returns how many
 				local function restoreShakes()
 					if not applied then
 						return 0
@@ -30126,7 +28363,6 @@ Private server travel needs teleport queue support]],
 					return restored
 				end
 
-				-- applies or undoes No Screen Shake; true when it is on
 				getgenv().RefreshNoScreenShake = function()
 					if getgenv().NoScreenShake == true then
 						local muted, hooked = applyNoShake()
@@ -30161,7 +28397,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- watcher, started once
 				task.spawn(function()
 					while task.wait(2) do
 						if getgenv().NoScreenShake == true then
@@ -30173,16 +28408,13 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- RefreshStreamerMode
 			do
-				-- streamer mode: also defines StreamerNamesFor (used by the esp) and StreamerInfo
 
 				local Players = game:GetService("Players")
 				local CoreGui = game:GetService("CoreGui")
 				local RunService = game:GetService("RunService")
 				local LocalPlayer = Players.LocalPlayer
 
-				-- defaults
 				getgenv().StreamerMode = getgenv().StreamerMode == true
 				getgenv().StreamerHideMe = getgenv().StreamerHideMe ~= false
 				getgenv().StreamerHideTeam = getgenv().StreamerHideTeam ~= false
@@ -30207,24 +28439,21 @@ Private server travel needs teleport queue support]],
 					or { "PlayerList", "ExperienceChat", "Chat", "BubbleChat" }
 				getgenv().StreamerMinName = getgenv().StreamerMinName or 3
 
-				-- state
 				local active = false
-				local sweeping = false -- re-entrancy flag of the sweep
-				local lastNamesSignature = nil -- string of the covered names from the last sweep
+				local sweeping = false
+				local lastNamesSignature = nil
 				local settingsSignature = nil
-				local masked = setmetatable({}, { __mode = "k" }) -- label -> { orig = original text, masked = replaced text }
-				local checked = setmetatable({}, { __mode = "k" }) -- label -> text last checked without a match
-				local touched = setmetatable({}, { __mode = "k" }) -- labels we replaced (restored by restoreAll)
-				local hooked = setmetatable({}, { __mode = "k" }) -- labels with a Text-changed connection
-				local rootsHooked = setmetatable({}, { __mode = "k" }) -- guis with a DescendantAdded connection
-				local hot = setmetatable({}, { __mode = "k" }) -- labels whose text changed since the last render step
+				local masked = setmetatable({}, { __mode = "k" })
+				local checked = setmetatable({}, { __mode = "k" })
+				local touched = setmetatable({}, { __mode = "k" })
+				local hooked = setmetatable({}, { __mode = "k" })
+				local rootsHooked = setmetatable({}, { __mode = "k" })
+				local hot = setmetatable({}, { __mode = "k" })
 
-				-- log function isn't in this part of the dump, guessed
 				local function log(text)
 					pcall(print, text)
 				end
 
-				-- who gets covered
 				local function maskFor(player)
 					if player == LocalPlayer then
 						if getgenv().StreamerHideMe == false then
@@ -30256,7 +28485,6 @@ Private server travel needs teleport queue support]],
 					return getgenv().StreamerMaskOther or "discord.gg/tensenhub"
 				end
 
-				-- the names streamer mode replaces for a player and the mask to show; nil when off
 				local function streamerNamesFor(player)
 					if not player then
 						return nil
@@ -30277,14 +28505,12 @@ Private server travel needs teleport queue support]],
 
 				getgenv().StreamerNamesFor = streamerNamesFor
 
-				-- list of { name, low, mask } to cover, longest name first
 				local function getNames()
 					local list = {}
 					local seen = {}
-					-- min name length, defaults to 3
+
 					local minLen = tonumber(getgenv().StreamerMinName) or 3
 
-					-- adds a name (and its lowercase form) to the list streamer mode hides
 					local function addName(name, mask)
 						if type(name) ~= "string" or #name < minLen then
 							return
@@ -30322,7 +28548,6 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- the guis that are scanned
 				local function getRoots()
 					local roots = {}
 					local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
@@ -30354,7 +28579,6 @@ Private server travel needs teleport queue support]],
 					return roots
 				end
 
-				-- text masking. tag ranges "<...>" in the text, nil if none
 				local function findTags(text)
 					if not string.find(text, "<", 1, true) then
 						return nil
@@ -30381,7 +28605,6 @@ Private server travel needs teleport queue support]],
 					return ranges
 				end
 
-				-- true when a text range falls inside a rich-text tag
 				local function inTag(ranges, s, e)
 					if not ranges then
 						return false
@@ -30396,7 +28619,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- returns the new text and whether anything was replaced
 				local function maskText(text, names)
 					if type(text) ~= "string" or text == "" or #text > 500 then
 						return text, false
@@ -30434,7 +28656,6 @@ Private server travel needs teleport queue support]],
 							pos = e + 1
 						end
 
-						-- the end of this function was missing, this is the smallest tail that makes it work
 						if hit then
 							pieces[#pieces + 1] = string.sub(text, pos)
 							text = table.concat(pieces)
@@ -30446,7 +28667,6 @@ Private server travel needs teleport queue support]],
 					return text, changed
 				end
 
-				-- mask one label if it has a covered name, true if masked
 				local function applyLabel(instance, names)
 					if not (instance and (instance:IsA("TextLabel") or instance:IsA("TextButton"))) then
 						return false
@@ -30492,7 +28712,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- keep a label masked when the game rewrites its Text
 				local function hookLabel(instance)
 					if hooked[instance] then
 						return
@@ -30513,7 +28732,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- streamer mode: masks names in labels as they are added
 				local function onDescendantAdded(instance)
 					if getgenv().StreamerMode ~= true and getgenv().StreamerHideUserId ~= true then
 						return
@@ -30532,7 +28750,6 @@ Private server travel needs teleport queue support]],
 					hookLabel(instance)
 				end
 
-				-- per-frame fix-up of labels that changed text since the last frame
 				local cachedNames = nil
 				local cachedNamesTime = 0
 
@@ -30572,7 +28789,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- hooks every GUI root not hooked yet for streamer mode
 				local function hookRoots()
 					for _, root in ipairs(getRoots()) do
 						if not rootsHooked[root] then
@@ -30585,7 +28801,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- full sweep over every scanned gui, time-sliced
 				local function sweep()
 					if sweeping then
 						return
@@ -30668,7 +28883,6 @@ Private server travel needs teleport queue support]],
 					getgenv().StreamerHidden = hidden
 				end
 
-				-- put every replaced label back; returns how many were restored
 				local function restoreAll()
 					local restored = 0
 
@@ -30688,7 +28902,6 @@ Private server travel needs teleport queue support]],
 					return restored
 				end
 
-				-- only the first four parts survived, so the signature is just those joined
 				local function updateSettingsSignature()
 					settingsSignature = table.concat({
 						tostring(getgenv().StreamerMode),
@@ -30698,12 +28911,11 @@ Private server travel needs teleport queue support]],
 					}, "|")
 				end
 
-				-- entry point
 				local function refreshStreamerMode()
 					if getgenv().StreamerMode == true or getgenv().StreamerHideUserId == true then
 						active = true
 						pcall(hookRoots)
-						-- undo old replacements before sweeping again
+
 						pcall(restoreAll)
 						return pcall(sweep)
 					end
@@ -30724,7 +28936,6 @@ Private server travel needs teleport queue support]],
 
 				getgenv().RefreshStreamerMode = refreshStreamerMode
 
-				-- report on streamer mode and the names it hides
 				getgenv().StreamerInfo = function()
 					local names = getNames()
 					local lines = {}
@@ -30752,7 +28963,6 @@ Private server travel needs teleport queue support]],
 					return text
 				end
 
-				-- background loop, spawned so loading doesn't block
 				task.spawn(function()
 					local lastSweep = 0
 					local lastSignature = nil
@@ -30777,20 +28987,16 @@ Private server travel needs teleport queue support]],
 
 						continue
 
-						-- what the original did when it's off is unknown, nothing here
 					end
 				end)
 			end
 
-			-- RehookAntiStun
 			do
-				-- RehookAntiStun(): hooks ChildAdded to strip stun objects while AntiStun is on
 
 				local localPlayer = game:GetService("Players").LocalPlayer
 
 				local connections = {}
 
-				-- anti-stun: removes stun effects as soon as they are added to the character
 				local function onStunChild(instance)
 					if getgenv().AntiStun ~= true then
 						return
@@ -30849,7 +29055,6 @@ Private server travel needs teleport queue support]],
 					table.insert(connections, instance.ChildAdded:Connect(onStunChild))
 				end
 
-				-- reconnects the anti-stun watchers to the current character
 				getgenv().RehookAntiStun = function()
 					for _, connection in ipairs(connections) do
 						pcall(function()
@@ -30864,9 +29069,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- TPToIsland
 			do
-				-- TPToIsland and the helpers it needs (TPNotice, DropToGround, LoopIslandTP), only set if missing. needs getgenv().tpCharacter and FloorUnder
 
 				local function log(message)
 					local bmLog = getgenv().BMLog
@@ -30875,10 +29078,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- stops a running island tween first (the hub doesn't export its stop function, so this can be nil)
-				local stopTween = getgenv().StopCurrentTween -- hub tween stop
+				local stopTween = getgenv().StopCurrentTween
 
-				-- TPNotice
 				getgenv().TPNotice = getgenv().TPNotice
 					or function(message)
 						log("[TP] " .. tostring(message))
@@ -30892,7 +29093,6 @@ Private server travel needs teleport queue support]],
 						end)
 					end
 
-				-- DropToGround(character, lift, options): ray down and stand on the hit
 				getgenv().DropToGround = getgenv().DropToGround
 					or function(character, lift, options)
 						options = options or {}
@@ -30955,7 +29155,6 @@ Private server travel needs teleport queue support]],
 						return cframe, hitInstance
 					end
 
-				-- LoopIslandTP: step() every frame, reset after TPIslandHold, keep going for TPIslandHoldAfter
 				getgenv().LoopIslandTP = getgenv().LoopIslandTP
 					or function(character, humanoid, rootPart, step)
 						if not humanoid then
@@ -30963,7 +29162,6 @@ Private server travel needs teleport queue support]],
 							return false
 						end
 
-						-- new token cancels any older loop
 						getgenv().TPIslandLoopToken = {}
 						getgenv().StartTweenIsland = false
 						local myToken = getgenv().TPIslandLoopToken
@@ -31064,7 +29262,6 @@ Private server travel needs teleport queue support]],
 						return resetOk
 					end
 
-				-- island name -> where to stand (+ how it was found)
 				local function resolveIslandTarget(name)
 					local islands = workspace:FindFirstChild("Islands")
 
@@ -31098,7 +29295,6 @@ Private server travel needs teleport queue support]],
 						local rayDrop = boxSize.Y + topMargin + 200
 						local groundRayLift = getgenv().GroundRayLift or 3
 
-						-- the body of this logger was lost, does nothing
 						local function logGround(reason)
 							if getgenv().GroundRayLog == false then
 								return
@@ -31109,7 +29305,6 @@ Private server travel needs teleport queue support]],
 							end
 						end
 
-						-- 1) straight down from just above the pivot
 						local hitPosition, hitInstance = getgenv().FloorUnder(
 							pivot.Position + Vector3.new(0, 2, 0),
 							{ Include = { island }, Drop = rayDrop }
@@ -31184,11 +29379,9 @@ Private server travel needs teleport queue support]],
 					return CFrame.new(position), how
 				end
 
-				-- TPToIsland(tpIsland)
 				getgenv().TPToIsland = function(tpIsland)
 					tpIsland = tpIsland or getgenv().TPIsland
 
-					-- dropdown value is a one-element list
 					if type(tpIsland) == "table" then
 						tpIsland = tpIsland[1]
 					end
@@ -31198,7 +29391,6 @@ Private server travel needs teleport queue support]],
 						return false
 					end
 
-					-- 1) where to go
 					local fixedSpot = getgenv().tpFixedSpot(tpIsland)
 					local target, how
 
@@ -31250,7 +29442,6 @@ Private server travel needs teleport queue support]],
 						pcall(stopTween)
 					end
 
-					-- 2) who is moving
 					local character = getgenv().tpCharacter()
 					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 					local rootPart = character and character:FindFirstChild("HumanoidRootPart")
@@ -31267,7 +29458,6 @@ Private server travel needs teleport queue support]],
 						and tpIsland ~= "Fishman Teleporter"
 						and getgenv().IslandDropToGround ~= false
 
-					-- one frame of teleporting
 					local function step()
 						if dropToGround and how ~= "island ground" then
 							local newTarget, newHow = resolveIslandTarget(tpIsland)
@@ -31300,7 +29490,6 @@ Private server travel needs teleport queue support]],
 						return true
 					end
 
-					-- 4) hold the spot, reset, hold again
 					if not getgenv().LoopIslandTP(character, humanoid, rootPart, step) then
 						return false
 					end
@@ -31328,21 +29517,18 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- TradeInfo
 			do
-				-- TradeInfo(): prints and returns a short summary of the auto trade state
+
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- falls through to TradeItemAlt when TradeItemMain is nil (same as the dump)
 				local function tradeItemNames(isMain)
 					return getgenv().NormalizeSelectedItems(
 						isMain and getgenv().TradeItemMain or getgenv().TradeItemAlt or {}
 					)
 				end
 
-				-- how many of `item` are in the inventory
 				local function inventoryCount(item)
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 
@@ -31402,7 +29588,6 @@ Private server travel needs teleport queue support]],
 					return localPlayer.Name == getgenv().TradeMainAccount
 				end
 
-				-- report on the trade helper (role and items)
 				getgenv().TradeInfo = function()
 					local altItems = tradeItemNames(false)
 					local mainItems = tradeItemNames(true)
@@ -31423,19 +29608,16 @@ Private server travel needs teleport queue support]],
 						getgenv().TradeMainSendQty or 1
 					)
 
-					-- uses print, the hub's own loggers are no-ops here
 					print(text)
 
 					return text
 				end
 			end
 
-			-- npcHasForceField
 			do
-				-- npcHasForceField(npc): true for npcs with a ForceField (trainers / safe zone), memoised 2s
+
 				local memo = setmetatable({}, { __mode = "k" })
 
-				-- true when an NPC has a force field (cached for 2 seconds)
 				getgenv().npcHasForceField = function(instance)
 					if not (instance and instance.Parent) then
 						return false
@@ -31447,7 +29629,6 @@ Private server travel needs teleport queue support]],
 						return cached.v
 					end
 
-					-- starts false, set inside the pcall
 					local hasForceField = false
 
 					pcall(function()
@@ -31468,9 +29649,8 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- swordNameAllowed(name): only the PikaV2 sword when PikaV2 is wanted, everything else otherwise
 			getgenv().swordNameAllowed = function(name)
-				-- falls back to WeaponType == "PikaV2" if wantPikaV2 isn't there
+
 				local wantPikaV = getgenv().wantPikaV2
 				local wantsPika = if type(wantPikaV) == "function"
 					then wantPikaV()
@@ -31483,13 +29663,10 @@ Private server travel needs teleport queue support]],
 				return name ~= getgenv().PikaV2SwordName
 			end
 
-			-- tpCharacter
 			do
-				-- tpCharacter(): the local character or nil (best guess at which dump function this was)
 
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- our character model (Character, else the one in workspace.PlayerCharacters)
 				getgenv().tpCharacter = function()
 					local character = localPlayer.Character
 
@@ -31511,12 +29688,10 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- vertFaceMouse
 			do
-				-- vertFaceMouse(faceMouse): like sendFaceMouse but always fires the remote
+
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-				-- turns facing-mouse on/off for vertical teleports (game module, else the aim-stance remote)
 				getgenv().vertFaceMouse = function(faceMouse)
 					if faceMouse and getgenv().faceMouseBanned and getgenv().faceMouseBanned() then
 						faceMouse = false
@@ -31551,23 +29726,17 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- wantPikaV2(): PikaV2 picked for farming or bosses
 			getgenv().wantPikaV2 = function()
 				return getgenv().WeaponType == "PikaV2" or getgenv().WeaponTypeBoss == "PikaV2"
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.15 Hub / farming: auto farm, combat, tween engine, bosses
-			-- ----------------------------------------------------------------
-
-			-- farm helpers
 			do
-				-- helpers for the auto farm loop (level, peli, quest panel, boss checks, fishman route...), only set if missing
+
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local localPlayer = Players.LocalPlayer
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
-				local stopTween = getgenv().StopCurrentTween -- hub tween stop
+				local tweenState = getgenv().__TensenTweenState
+				local stopTween = getgenv().StopCurrentTween
 				tweenState = tweenState or getgenv().__TensenTweenState or { Enabled = false }
 				local FIRST_SEA = 3978370137
 				local SECOND_SEA = 7465136166
@@ -31614,7 +29783,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- player level read from the HUD, nil when not found
 				local function Level()
 					local gui = playerGui()
 					local hud = gui and gui:FindFirstChild("HUD")
@@ -31631,7 +29799,6 @@ Private server travel needs teleport queue support]],
 					return (tonumber(level.Text:match("%d+")))
 				end
 
-				-- peli (money) read from the HUD, 0 when not found
 				local function PeliAmount()
 					local gui = playerGui()
 					local hud = gui and gui:FindFirstChild("HUD")
@@ -31654,7 +29821,6 @@ Private server travel needs teleport queue support]],
 					return main and main.Visible == true
 				end
 
-				-- living npc with this name?
 				local function BossAliveByName(name)
 					local npcs = workspace:FindFirstChild("NPCs")
 
@@ -31678,8 +29844,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- true when the player owns buso haki (skills in their stats, or it is active on the
-				-- character)
 				local function HasBusoHaki()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 
@@ -31754,7 +29918,6 @@ Private server travel needs teleport queue support]],
 						end
 					end
 
-					-- last try: a buso / haki element on the hud
 					local gui = playerGui()
 					local hud = gui and gui:FindFirstChild("HUD")
 
@@ -31782,7 +29945,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- roger or mihawk window open or opening within 180s. "already killed" flags come from RogerDoneWindow / MihawkDoneWindow if something sets them
 				local function UmiBossComingUp()
 					if game.PlaceId ~= SECOND_SEA then
 						return false
@@ -31813,7 +29975,6 @@ Private server travel needs teleport queue support]],
 						or false
 				end
 
-				-- travel. quest / spawn spot (first sea: fishman karate users, second sea: pj and the crazy wolves)
 				local function TweenToSP()
 					local cframe = nil
 
@@ -31862,7 +30023,6 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- the two npc spots inside fishman island, which one is becky is a guess
 				local function TweenFishmanSetSpawn()
 					tweenToCFrame({
 						CFrame = CFrame.new(
@@ -31886,7 +30046,6 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- tweens to Becky (the Fishman Island NPC)
 				local function TweenToBecky()
 					tweenToCFrame({
 						CFrame = CFrame.new(
@@ -31910,10 +30069,8 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- one of these two spots is the geppo trainer, not sure which, so it alternates until Yi shows up
 				local geppoTries = 0
 
-				-- tweens to the Geppo trainer, alternating between its two spots
 				local function TweenToGeppo()
 					geppoTries += 1
 					local cframe
@@ -31959,7 +30116,6 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- leave fishman island, wait until above Y 0
 				local function TweenToLeaveFishman()
 					stopNow()
 					tweenToCFrame({
@@ -31996,7 +30152,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- fishman island entry. the real threshold isn't known: inside is around Y -2150, everything else is above -100, so -1000
 				local FISHMAN_INSIDE_Y = -1000
 
 				local function insideFishman(part)
@@ -32007,7 +30162,6 @@ Private server travel needs teleport queue support]],
 					return part.Position.Y < (getgenv().FishmanInsideY or FISHMAN_INSIDE_Y)
 				end
 
-				-- the fishman portal part
 				local function portalPart()
 					local teleporters = workspace:FindFirstChild("AreaTeleporters")
 					local firstSea = teleporters and teleporters:FindFirstChild("FirstSea")
@@ -32040,7 +30194,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- wait for SpeedBypass to stop being negative (FishmanBypassWait, default 10s)
 				local function FishmanWaitBypass(alive)
 					local deadline = tick() + (getgenv().FishmanBypassWait or 10)
 					local counted = false
@@ -32079,7 +30232,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- within 12 studs of the leg's cframe
 				local function FishmanLegDone(cframe)
 					local root = rootAndHumanoid()
 
@@ -32090,7 +30242,6 @@ Private server travel needs teleport queue support]],
 					return (root.Position - cframe.Position).Magnitude <= (getgenv().FishmanLegReach or 12)
 				end
 
-				-- turn facingMouse off before a flat fishman flight, true when it's off
 				local function FishmanFaceMouseOff()
 					if getgenv().FishmanClearFaceMouse == false then
 						return true
@@ -32130,7 +30281,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- tp onto the portal until we're inside the island
 				local function EnterFishmanPortal()
 					local root, humanoid = rootAndHumanoid()
 
@@ -32204,7 +30354,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- fly the route leg by leg, then walk through the portal. the original route list is missing, so it's one leg to 30 studs above the portal
 				local function fishmanLegs()
 					local portal = portalPart()
 
@@ -32215,7 +30364,6 @@ Private server travel needs teleport queue support]],
 					return { CFrame.new(portal.Position + Vector3.new(0, getgenv().FishmanApproachLift or 30, 0)) }
 				end
 
-				-- tweens to Fishman Island leg by leg (under the water surface), giving up on legs that fail
 				local function TweenToFishManIsland()
 					local legs = fishmanLegs()
 					local yUpCheck = getgenv().YUpCheck
@@ -32349,14 +30497,13 @@ Private server travel needs teleport queue support]],
 				define("FishmanFaceMouseOff", FishmanFaceMouseOff)
 			end
 
-			-- auto farm
 			do
-				-- auto farm threads: quest/mob loop, geppo trainer, kaitun second sea trip, toggle-off watcher. reloading replaces the token so old threads stop
+
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local localPlayer = Players.LocalPlayer
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
-				local stopTween = getgenv().StopCurrentTween -- hub tween stop
+				local tweenState = getgenv().__TensenTweenState
+				local stopTween = getgenv().StopCurrentTween
 				tweenState = tweenState or getgenv().__TensenTweenState or { Enabled = false }
 				local FIRST_SEA = 3978370137
 				local SECOND_SEA = 7465136166
@@ -32382,7 +30529,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- call a helper by name only if it exists
 				local function call(name, ...)
 					local f = getgenv()[name]
 
@@ -32399,7 +30545,6 @@ Private server travel needs teleport queue support]],
 					until done() or stale()
 				end
 
-				-- alive character with a root part
 				local function alive()
 					local character = localPlayer.Character
 
@@ -32467,7 +30612,6 @@ Private server travel needs teleport queue support]],
 					return getgenv().AutoJuzoBoss and call("BossAliveByName", "Juzo the Diamondback")
 				end
 
-				-- ===== 1. the Auto Farm loop =====
 				task.spawn(function()
 					task.wait()
 
@@ -32494,7 +30638,7 @@ Private server travel needs teleport queue support]],
 						local scrollHold = getgenv().ScrollHoldLive ~= nil and getgenv().ScrollHoldLive()
 
 						if scrollHold then
-							-- the scroll camper owns the character: step aside until it lets go
+
 							if tweenState.Enabled then
 								stopNow()
 								tweenState.Enabled = false
@@ -32566,7 +30710,7 @@ Private server travel needs teleport queue support]],
 							and peli() >= 50000
 							and not skyWalk
 						then
-							-- geppo first, the trainer thread does the walking
+
 							repeat
 								task.wait(0.1)
 								local skill = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
@@ -32591,7 +30735,7 @@ Private server travel needs teleport queue support]],
 						end
 
 						if umiBossEngaged() or juzoUp() or getgenv().BossLootDwelling then
-							-- a boss fight / loot dwell is running: stay out of its way
+
 							waitUntil(function()
 								return not (
 									(umiBossEngaged() or juzoUp() or getgenv().BossLootDwelling)
@@ -32638,7 +30782,7 @@ Private server travel needs teleport queue support]],
 							and not hasHaki
 							and (onYetiQuest or myLevel >= 80 and peli() >= 25000)
 						then
-							-- haki quest takes over until buso is owned
+
 							if tweenState.Enabled then
 								stopNow()
 								tweenState.Enabled = false
@@ -32685,7 +30829,7 @@ Private server travel needs teleport queue support]],
 							end
 
 							if not building or far then
-								-- not at fishman island yet: fly there, wait for it to load, set spawn
+
 								if not getgenv().autofarm then
 									continue
 								end
@@ -32809,7 +30953,7 @@ Private server travel needs teleport queue support]],
 						end
 
 						if questMainVisible() == false then
-							-- no quest: walk to PJ, talk, take "Help PJ"
+
 							if tweenState.Enabled then
 								stopNow()
 								tweenState.Enabled = false
@@ -32871,7 +31015,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- geppo trainer loop
 				task.spawn(function()
 					task.wait()
 
@@ -32949,7 +31092,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- kaitun: go to second sea at level 425 with a world scroll
 				task.spawn(function()
 					task.wait()
 					local deadline = 0
@@ -32963,7 +31105,6 @@ Private server travel needs teleport queue support]],
 							continue
 						end
 
-						-- scrolls in the bag
 						local count = 0
 
 						if type(getgenv().WorldScrollCount) == "function" then
@@ -32978,7 +31119,6 @@ Private server travel needs teleport queue support]],
 							continue
 						end
 
-						-- the original had one more check here that couldn't be recovered
 						if os.clock() < deadline then
 							continue
 						end
@@ -33001,7 +31141,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- toggle-off watcher. the hub's toggles lost their "stop the tween" call, so this stops it
 				task.spawn(function()
 					task.wait()
 					local flags = {
@@ -33042,9 +31181,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- fishman aggro
 			do
-				-- resets the Aggro flag on fishman karate users / yetis that lost their target (every 2s). MarkMobAggro sets it, nothing in here calls that
+
 				local loops = getgenv().__TensenFarmLoops
 
 				if not loops then
@@ -33056,7 +31194,6 @@ Private server travel needs teleport queue support]],
 				loops["F1.Aggro"] = token
 				local AGGRO_NAMES = { ["Fishman Karate User"] = true, Yeti = true }
 
-				-- marks the mobs from AGGRO_NAMES that a hit landed on as aggroed
 				local function MarkMobAggro(instances)
 					for _, instance in ipairs(instances) do
 						local parent = instance.Parent
@@ -33110,9 +31247,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- combat core
 			do
-				-- combat helpers the farms call through getgenv (weapons, targets, range, feints)
+
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local LocalPlayer = Players.LocalPlayer
@@ -33127,7 +31263,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- the local character, waiting for it if needed
 				getgenv().Char = function()
 					local character = LocalPlayer.Character
 					if character then
@@ -33141,7 +31276,6 @@ Private server travel needs teleport queue support]],
 					return character
 				end
 
-				-- melee unless it's a sword, rod, pickaxe or axe (MeleeTool / Category attributes override)
 				getgenv().isMeleeTool = function(instance)
 					if not instance or not instance:IsA("Tool") then
 						return false
@@ -33167,7 +31301,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- first melee tool in the character (or the given container)
 				getgenv().equippedMelee = function(instance)
 					if not instance then
 						return nil
@@ -33180,7 +31313,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- first melee tool in the backpack
 				getgenv().backpackMelee = function()
 					local backpack = LocalPlayer:FindFirstChild("Backpack")
 					if not backpack then
@@ -33194,7 +31326,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- name of the allowed sword in hand, else nil
 				getgenv().equippedSword = function(instance)
 					if not instance then
 						return nil
@@ -33211,7 +31342,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- first allowed sword in the backpack
 				getgenv().backpackSword = function()
 					local backpack = LocalPlayer:FindFirstChild("Backpack")
 					local swords = swordFolder()
@@ -33230,12 +31360,10 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- what we're actually holding ("Sword" / "Melee"), falls back to the wanted type, cached for WeaponCacheTTL
 				local weaponChar = nil
 				local weaponAt = 0
 				local weaponClass = nil
 
-				-- the weapon type actually held right now (sword or melee), else the wanted one
 				getgenv().weaponNow = function(wanted)
 					local character = LocalPlayer.Character
 					if not character then
@@ -33260,9 +31388,8 @@ Private server travel needs teleport queue support]],
 					return result
 				end
 
-				-- same routine for the farm weapon (WeaponType) and the boss weapon (WeaponTypeBoss)
 				local function waitForTool(character, name)
-					local deadline = os.clock() + 3 -- deadline added so a failed equip doesn't hang
+					local deadline = os.clock() + 3
 					repeat
 						task.wait()
 					until character:FindFirstChild(name)
@@ -33272,7 +31399,6 @@ Private server travel needs teleport queue support]],
 						or LocalPlayer.Character.Humanoid.Health <= 0
 				end
 
-				-- equips the given weapon type from the bag (only allowed swords)
 				local function equipWeapon(weaponType)
 					local character = getgenv().Char()
 					local humanoid = character and character:FindFirstChild("Humanoid")
@@ -33287,7 +31413,7 @@ Private server travel needs teleport queue support]],
 							return
 						end
 						if not getgenv().backpackMelee() then
-							-- no melee tool anywhere: keep a held sword or pull one from the bag
+
 							if getgenv().equippedSword(character) then
 								return
 							end
@@ -33328,7 +31454,7 @@ Private server travel needs teleport queue support]],
 							end
 						end
 					end
-					-- the rest of this branch was missing, mirrors the melee branch above
+
 					local sword = getgenv().backpackSword()
 					if not sword then
 						return
@@ -33346,7 +31472,6 @@ Private server travel needs teleport queue support]],
 					waitForTool(character, sword.Name)
 				end
 
-				-- names made up, the originals were unnamed
 				getgenv().equipFarmWeapon = function()
 					return equipWeapon(getgenv().WeaponType)
 				end
@@ -33355,7 +31480,6 @@ Private server travel needs teleport queue support]],
 					return equipWeapon(getgenv().WeaponTypeBoss)
 				end
 
-				-- releases the aim stance before a swing
 				getgenv().dropAimStance = function()
 					local release = getgenv().releaseAimStance
 					if release then
@@ -33363,7 +31487,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- true while dodging / retreating on low health / replaying, the m1 loops hold fire
 				getgenv().combatPaused = function()
 					return (
 						getgenv().EvadingBoss
@@ -33380,7 +31503,6 @@ Private server travel needs teleport queue support]],
 					) == true
 				end
 
-				-- the player Tween To Player fights
 				getgenv().PvPTarget = function()
 					local character = LocalPlayer.Character
 					local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -33418,9 +31540,8 @@ Private server travel needs teleport queue support]],
 					return best
 				end
 
-				-- nearest living npc with that name -> model, studs, how many are alive. only if nothing set it already
 				if getgenv().findNearestAlive == nil then
-					-- the closest living NPC with this name, its distance, and how many are alive
+
 					getgenv().findNearestAlive = function(name)
 						local npcs = workspace:FindFirstChild("NPCs")
 						local character = LocalPlayer.Character
@@ -33450,7 +31571,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- m1 reach, kill aura and the tween farms widen it (never below 15)
 				getgenv().combatRange = function()
 					local range = 15
 					if getgenv().KillAura then
@@ -33465,7 +31585,6 @@ Private server travel needs teleport queue support]],
 					return range
 				end
 
-				-- root parts of everything the m1 loops can hit within `distance`, nearest first
 				getgenv().targetsInRange = function(distance)
 					local parts = {}
 					local character = LocalPlayer.Character
@@ -33540,7 +31659,6 @@ Private server travel needs teleport queue support]],
 					return parts
 				end
 
-				-- same as the big mom module's targetBlocking, used when that one isn't there
 				local function localTargetBlocking(instance)
 					if not (instance and instance.Parent) then
 						return false
@@ -33584,7 +31702,6 @@ Private server travel needs teleport queue support]],
 					return fn(instance)
 				end
 
-				-- fake m1 on block per farm mode, FeintOnBlock = false still wins
 				local function feintEnabled()
 					if getgenv().FeintOnBlock == false then
 						return false
@@ -33595,14 +31712,11 @@ Private server travel needs teleport queue support]],
 					return getgenv().NPCFeintOnBlock ~= false
 				end
 
-				-- target blocking: fake swing, wait FeintRetry, true = don't hit now
 				local feintState = setmetatable({}, { __mode = "k" })
 
-				-- feints instead of hitting while the target blocks (boss farms use their own feint); true
-				-- when it feinted
 				getgenv().farmFeint = function(part, weaponType, index, animation)
 					local model = part and part.Parent
-					-- per-boss fake m1 settings (bossFeint) decide when the model has a key
+
 					local keyed, keyFor = getgenv().bossFeint, getgenv().bossKeyFor
 					if keyed and keyFor and model and keyFor(model) then
 						return keyed(part, weaponType, index, animation) == true
@@ -33659,7 +31773,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- first target, skipping blockers when fake m1 is off (nil if all are blocking)
 				getgenv().pickAttackTarget = function(list)
 					for _, part in ipairs(list) do
 						if part and part.Parent and (feintEnabled() or not targetBlocking(part.Parent)) then
@@ -33670,9 +31783,8 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- vertical tp
 			do
-				-- vertical tp for TweenToCFrame: big height changes (over VerticalTpStep, 900) are done in hops with facingMouse on
+
 				local Players = game:GetService("Players")
 				local RunService = game:GetService("RunService")
 				local LocalPlayer = Players.LocalPlayer
@@ -33683,9 +31795,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- wait for the facingMouse stance (up to VerticalTpFaceWait)
 				getgenv().ensureVertFaceMouse = function(character)
-					getgenv().VertOffToken = (getgenv().VertOffToken or 0) + 1 -- cancels a pending vertFaceMouseOff loop
+					getgenv().VertOffToken = (getgenv().VertOffToken or 0) + 1
 					character = character or LocalPlayer.Character
 					if not character then
 						return false
@@ -33701,7 +31812,6 @@ Private server travel needs teleport queue support]],
 					return character:GetAttribute("facingMouse") == true
 				end
 
-				-- turn the stance off and keep sending "off" until it drops
 				getgenv().vertFaceMouseOff = function()
 					getgenv().VertOffToken = (getgenv().VertOffToken or 0) + 1
 					local token = getgenv().VertOffToken
@@ -33725,8 +31835,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- climbs to targetY in VerticalTpStep hops with facing-mouse on; returns whether it got there
-				-- and the hops
 				getgenv().stepVerticalTP = function(part, targetY, label, stillActive)
 					local step = getgenv().VerticalTpStep or 900
 					local hops = 0
@@ -33746,7 +31854,7 @@ Private server travel needs teleport queue support]],
 						part.AssemblyLinearVelocity = Vector3.zero
 						hops += 1
 						getgenv().VerticalTpHops = (getgenv().VerticalTpHops or 0) + 1
-						-- hold still for VerticalTpHold and see how far the server pulls back
+
 						local pulledBack = 0
 						local connection = RunService.Heartbeat:Connect(function()
 							if not part.Parent then
@@ -33793,14 +31901,12 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- tween engine
 			do
-				-- movement engine: TweenToCFrame, TweenToMob, TweenToMob2. a few bits are rebuilt by hand (marked), the hub helpers it calls are optional
+
 				local Players = game:GetService("Players")
 				local RunService = game:GetService("RunService")
 				local LocalPlayer = Players.LocalPlayer
 
-				-- movers the script owns, the anti-stun / anti-knockback code leaves these alone
 				local scriptMoverNames = {
 					BM_ReactVel = true,
 					BM_DodgeGyro = true,
@@ -33834,9 +31940,8 @@ Private server travel needs teleport queue support]],
 					return state
 				end
 
-				-- used by the movement smoothing and the knockback loops
 				if getgenv().ScriptOwnsMovement == nil then
-					-- true while one of the script's movers (tween, gyro, velocity) controls the character
+
 					getgenv().ScriptOwnsMovement = function(root, humanoid)
 						if tweenState().Enabled then
 							return true
@@ -33861,11 +31966,9 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- own noclip, turns itself off when the tween ends
 				local noclipParts = {}
 				local noclipConn = nil
 
-				-- noclip on/off for the hub's own tweens (turns collisions off every Stepped)
 				local function setNoclip(on)
 					if on then
 						if noclipConn then
@@ -33873,7 +31976,7 @@ Private server travel needs teleport queue support]],
 						end
 						noclipConn = RunService.Stepped:Connect(function()
 							if not tweenState().Enabled then
-								-- the tween ended without calling us (StopCurrentTween): release
+
 								if noclipConn then
 									noclipConn:Disconnect()
 									noclipConn = nil
@@ -33914,11 +32017,10 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- m1 back and forth per boss key (rebuilt the same way as the big mom module's m1ShuffleOffset)
 				local shuffleStates = {}
 
 				if getgenv().bossShuffleOffset == nil then
-					-- back-and-forth offset for a boss farm (Juzo/Roger/Mihawk) while m1ing
+
 					getgenv().bossShuffleOffset = function(key, mobRoot)
 						if type(key) ~= "string" or getgenv()[key .. "Shuffle"] ~= true or not mobRoot then
 							return Vector3.zero
@@ -33956,14 +32058,12 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- rebuilt helpers for the cframe step (the originals weren't in the dump). bias: zero, steer straight at the goal
 				local function bias()
 					return Vector3.zero
 				end
 
-				-- true when something solid is at a position
 				local function blocked(position, ignore)
-					-- anything solid within 2 studs?
+
 					local params = RaycastParams.new()
 					params.FilterType = Enum.RaycastFilterType.Exclude
 					params.FilterDescendantsInstances = ignore or {}
@@ -33982,9 +32082,8 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- the first free spot on rings around a position, else the position itself
 				local function freeSpot(position, ignore, radius)
-					-- nearest free point around the spot (rings of r/4, r/2, r), the spot itself if nothing is free
+
 					for _, ring in ipairs({ radius / 4, radius / 2, radius }) do
 						for i = 0, 7 do
 							local angle = i * math.pi / 4
@@ -33997,9 +32096,8 @@ Private server travel needs teleport queue support]],
 					return position
 				end
 
-				-- how far the path ahead rises within maxStep studs, so the tween can step up
 				local function clearance(position, maxStep, params)
-					-- how far up we need to go for a short forward ray to clear what's in front
+
 					local character = LocalPlayer.Character
 					local root = character and character:FindFirstChild("HumanoidRootPart")
 					local look = root and root.CFrame.LookVector or Vector3.new(0, 0, -1)
@@ -34020,7 +32118,6 @@ Private server travel needs teleport queue support]],
 					return maxStep
 				end
 
-				-- nearest living mob by name (rebuilt), prefers ones that aren't aggro'd when needAggro is set
 				local function findMob(root, mobName, container, needAggro, exclude)
 					local best, bestDistance = nil, math.huge
 					for _, model in ipairs(container:GetChildren()) do
@@ -34047,7 +32144,6 @@ Private server travel needs teleport queue support]],
 					return best
 				end
 
-				-- look / right / up of a cframe
 				local function axes(cf)
 					local look = cf.LookVector
 					return look, cf.RightVector or Vector3.new(-look.Z, 0, look.X), cf.UpVector or Vector3.new(0, 1, 0)
@@ -34067,7 +32163,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- the engine. spec = { kind = "cframe" | "mob", mobKind, name, cfg, speed, noclip, walkOnWater, maxTime, ... }
 				local function startEngine(spec)
 					if getgenv().EvadingBoss or getgenv().LowHealthAnchored then
 						return false
@@ -34145,14 +32240,13 @@ Private server travel needs teleport queue support]],
 					local connection = nil
 					local startCharacter = character
 					local startClock = tick()
-					local vtpPhase = nil -- nil | "run" | "done"
+					local vtpPhase = nil
 					local usedVtp = false
 
 					local raycastParams = RaycastParams.new()
 					raycastParams.FilterType = Enum.RaycastFilterType.Exclude
 					raycastParams.FilterDescendantsInstances = { character }
 
-					-- ends a hub tween: zeroes and removes the movers, restores noclip and water walking
 					local function cleanup(arrived)
 						pcall(function()
 							velocity.Velocity = Vector3.zero
@@ -34197,20 +32291,17 @@ Private server travel needs teleport queue support]],
 						getgenv().NoclipOverride = false
 					end
 
-					-- TweenToCFrame step
 					local lastProgress = tick()
 					local lastFlat = Vector3.new(root.Position.X, 0, root.Position.Z)
 					local stuckUntil = 0
 					local stunStart = nil
 					local currentCharacter = character
 
-					-- one frame of a CFrame tween: steers toward the goal, handles stuns, timeouts and
-					-- arrival
 					local function cframeStep(dt)
 						local cfg = spec.cfg
 						local speed = spec.speed
 						if getgenv().firebreathMovementHeld and getgenv().firebreathMovementHeld() then
-							-- firebreath hold: stand still, the clock does not run
+
 							velocity.Velocity = Vector3.zero
 							startClock += dt
 							lastProgress = tick()
@@ -34224,7 +32315,7 @@ Private server travel needs teleport queue support]],
 						local timedOut = tick() - startClock >= spec.maxTime
 						if not state.Enabled or getgenv().EvadingBoss or getgenv().LowHealthAnchored or timedOut then
 							if timedOut and state.Enabled then
-								-- the dump returned here without cleaning up, which would hang callers waiting for Enabled == false
+
 								getgenv().TweenNeedsRetween = true
 								bmLog(
 									string.format(
@@ -34243,7 +32334,7 @@ Private server travel needs teleport queue support]],
 
 						local character = LocalPlayer.Character
 						if not character or not character.Parent then
-							return -- skips the frame, does not end the tween
+							return
 						end
 						if not root or root.Parent ~= character then
 							root = character:FindFirstChild("HumanoidRootPart")
@@ -34259,19 +32350,17 @@ Private server travel needs teleport queue support]],
 							raycastParams.FilterDescendantsInstances = { currentCharacter }
 						end
 						if gyro.Parent ~= root then
-							gyro.Parent = root -- the movers follow the root part
+							gyro.Parent = root
 						end
 						if velocity.Parent ~= root then
 							velocity.Parent = root
 						end
 
-						-- added: dead humanoid ends the tween
 						if humanoid.Health <= 0 then
 							cleanup(false)
 							return
 						end
 
-						-- stun hold
 						local isStunned = getgenv().isStunned or getgenv().isCharacterDowned
 						if isStunned and isStunned(character) then
 							velocity.Velocity = Vector3.zero
@@ -34295,7 +32384,7 @@ Private server travel needs teleport queue support]],
 								cleanup(false)
 								return
 							end
-							startClock += dt -- the stun does not count against MaxTime
+							startClock += dt
 							return
 						end
 						if stunStart then
@@ -34305,10 +32394,9 @@ Private server travel needs teleport queue support]],
 							if not (getgenv().firebreathMovementHeld and getgenv().firebreathMovementHeld()) then
 								root.Anchored = false
 							end
-							-- the dump is cut here, falls through to the normal flow
+
 						end
 
-						-- stuck: under 4 studs of progress in 1.5s -> 0.6s of climbing
 						local now = tick()
 						local flat = Vector3.new(root.Position.X, 0, root.Position.Z)
 						if (flat - lastFlat).Magnitude > 4 then
@@ -34319,12 +32407,10 @@ Private server travel needs teleport queue support]],
 							stuckUntil = now + 0.6
 						end
 
-						-- goal and steering point
 						local goal = spec.cframe.Position + spec.offset
 						local steer = goal + bias()
 						local position = root.Position
 
-						-- look-ahead: five rays, first hit decides the Y adjustment
 						local reach = math.max(5, speed * dt * 2.5)
 						local look, right, up = axes(root.CFrame)
 						local sideReach = math.max(3, reach - 2)
@@ -34385,7 +32471,7 @@ Private server travel needs teleport queue support]],
 										landing.Y
 									)
 								end
-								position = landing -- snap up / over the obstacle
+								position = landing
 							else
 								position = Vector3.new(
 									position.X,
@@ -34395,7 +32481,6 @@ Private server travel needs teleport queue support]],
 							end
 						end
 
-						-- vertical placement for this frame
 						if now < stuckUntil then
 							position = Vector3.new(
 								position.X,
@@ -34423,7 +32508,7 @@ Private server travel needs teleport queue support]],
 							and now >= stuckUntil
 							and goal.Y - position.Y > (tonumber(getgenv().TweenInstantYGap) or 6)
 						then
-							position = Vector3.new(position.X, goal.Y, position.Z) -- far below the goal: jump straight to its height
+							position = Vector3.new(position.X, goal.Y, position.Z)
 						end
 						if getgenv().clampYUp then
 							local okClamp, clamped = pcall(getgenv().clampYUp, root, position, "TweenToCFrame")
@@ -34432,19 +32517,18 @@ Private server travel needs teleport queue support]],
 							end
 						end
 						if not (getgenv().firebreathMovementHeld and getgenv().firebreathMovementHeld()) then
-							root.CFrame = CFrame.new(position) * root.CFrame.Rotation -- the per-frame snap (rotation kept)
+							root.CFrame = CFrame.new(position) * root.CFrame.Rotation
 						end
 						root.AssemblyLinearVelocity =
 							Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
 
-						-- facing, arrival, horizontal velocity
 						local toSteer = steer - root.Position
 						local toGoal = goal - root.Position
 						local flatToGoal = Vector3.new(toGoal.X, 0, toGoal.Z).Magnitude
 						if flatToGoal == 0 then
 							flatToGoal = 0.001
 						end
-						local step = speed * dt -- one frame of travel
+						local step = speed * dt
 						local snapRadius = math.max(1, step * 1.5)
 						local arriveRadius = math.max(0.5, step * 1.2)
 						local face = Vector3.new(steer.X, root.Position.Y, steer.Z)
@@ -34452,13 +32536,13 @@ Private server travel needs teleport queue support]],
 							gyro.CFrame = CFrame.new(root.Position, face)
 						end
 						if not (spec.teleportOnClose and flatToGoal <= snapRadius) then
-							if flatToGoal <= arriveRadius then -- arrived without a snap
+							if flatToGoal <= arriveRadius then
 								getgenv().WaterOverride = false
 								velocity.Velocity = Vector3.zero
 								root.AssemblyLinearVelocity = Vector3.zero
 								root.AssemblyAngularVelocity = Vector3.zero
 								local landedAt = root.Position
-								cleanup(true) -- MarkTweenArrived, tear down, Enabled = false
+								cleanup(true)
 								if getgenv().landAfterTween then
 									pcall(getgenv().landAfterTween, landedAt, "TweenToCFrame")
 								end
@@ -34467,7 +32551,7 @@ Private server travel needs teleport queue support]],
 								if dir.Magnitude == 0 then
 									dir = Vector3.new(1, 0, 0)
 								end
-								velocity.Velocity = dir.Unit * speed -- constant horizontal speed, no ramp
+								velocity.Velocity = dir.Unit * speed
 								local velocity = root.AssemblyLinearVelocity
 								if velocity.Magnitude > speed * 2 then
 									root.AssemblyLinearVelocity = velocity.Unit * (speed * 2)
@@ -34475,7 +32559,7 @@ Private server travel needs teleport queue support]],
 							end
 							return
 						end
-						-- close enough: snap onto the goal and finish
+
 						getgenv().ForceDisableFastWalk = true
 						getgenv().WaterOverride = false
 						if not (getgenv().firebreathMovementHeld and getgenv().firebreathMovementHeld()) then
@@ -34493,10 +32577,8 @@ Private server travel needs teleport queue support]],
 						end)
 					end
 
-					-- TweenToMob2 / TweenToMob step
 					local lastRetarget = 0
 
-					-- one frame of a mob tween: follows the mob at its offset (with the boss shuffle)
 					local function mobStep(dt)
 						local cfg = spec.cfg
 						local speed = spec.speed
@@ -34504,25 +32586,24 @@ Private server travel needs teleport queue support]],
 							return
 						end
 						if spec.maxTime and tick() - startClock >= spec.maxTime then
-							cleanup(false) -- MaxTime: plain cleanup, no TweenNeedsRetween here
+							cleanup(false)
 							return
 						end
 						local character = LocalPlayer.Character
 						local humanoid = character and character:FindFirstChild("Humanoid")
 						if not character or not humanoid or humanoid.Health <= 0 or character ~= startCharacter then
-							cleanup(false) -- the character changed or died: end the tween
+							cleanup(false)
 							return
 						end
 						if not state.Attached and isDowned(character) then
 							cleanup(false)
 							return
 						end
-						if getgenv().IsStunnedOverride then -- stunned: stand still, keep the tween
+						if getgenv().IsStunnedOverride then
 							velocity.Velocity = Vector3.zero
 							return
 						end
 
-						-- re-target at most once a second when the mob is gone
 						local now = tick()
 						local mobHumanoid = mob and mob:FindFirstChildOfClass("Humanoid")
 						local needRetarget, needAggro = false, false
@@ -34538,7 +32619,7 @@ Private server travel needs teleport queue support]],
 							end
 						end
 						if needRetarget and 1 <= now - lastRetarget then
-							-- the dump calls stopTween(false) here, but that would kill the movers used right below, so the tween only ends (further down) when no mob is left
+
 							lastRetarget = now
 							mob = findMob(root, spec.mobName, spec.container, needAggro, needAggro and mob or nil)
 								or (needAggro and mob or nil)
@@ -34552,22 +32633,21 @@ Private server travel needs teleport queue support]],
 							return
 						end
 
-						-- behind distance and hover offset
 						local behind = spec.behind
 						local offsetVector = spec.offset
 						if mob.Name == "Hawk Eye" or spec.mobName == "Hawk Eye" then
 							if hawkEyeDodging() then
-								behind = 18 -- 18 behind, 15 up while Hawk Eye dodges
+								behind = 18
 								offsetVector = Vector3.new(0, 15, 0)
 							else
-								behind = 8 -- 8 behind, 14 up
+								behind = 8
 								offsetVector = Vector3.new(0, 14, 0)
 							end
 						end
 						local shuffle = Vector3.zero
 						if spec.mobKind == 2 and cfg.BossKey then
 							local dodging = cfg.BossKey == "Mihawk" and hawkEyeDodging()
-							local y = tonumber(getgenv()[cfg.BossKey .. "OffsetY"]) -- "<Key>OffsetY" slider replaces the hover height
+							local y = tonumber(getgenv()[cfg.BossKey .. "OffsetY"])
 							if y and not dodging then
 								offsetVector = Vector3.new(offsetVector.X, y, offsetVector.Z)
 							end
@@ -34584,7 +32664,6 @@ Private server travel needs teleport queue support]],
 						local away = root.Position - goal
 						local climbBoost = 0
 
-						-- raycast on and farther than TeleportDistance: look ahead (5 rays for TweenToMob2, 9 for TweenToMob)
 						if spec.raycastEnabled and not (away.Magnitude <= teleportDistance) then
 							local p = root.Position
 							local look, right, up = axes(root.CFrame)
@@ -34631,7 +32710,7 @@ Private server travel needs teleport queue support]],
 										root.Position.Y + reach
 									)
 								end
-								-- rebuilt: something solid that isn't a character gets climbed (extra upward speed this frame)
+
 								if not isCharacter and hitPart.CanCollide ~= false then
 									climbBoost = speed
 									state.ClimbStartTime = state.ClimbStartTime or now
@@ -34641,19 +32720,18 @@ Private server travel needs teleport queue support]],
 							end
 						end
 
-						-- ---- steering ----
 						local flatDistance = Vector3.new(toGoal.X, 0, toGoal.Z).Magnitude
 						local distance = toGoal.Magnitude
 						if distance == 0 then
 							distance = 0.001
 						end
-						local aim = Vector3.new(goal.X, root.Position.Y, goal.Z) -- face the goal horizontally
+						local aim = Vector3.new(goal.X, root.Position.Y, goal.Z)
 						if (aim - root.Position).Magnitude > 0.001 then
 							gyro.CFrame = CFrame.new(root.Position, aim)
 						end
 
 						if cfg.TeleportOnClose ~= false and distance <= teleportDistance then
-							-- close: snap onto the hover point (keep rotation), stop, mark attached. the position logging hooks are left out
+
 							root.CFrame = CFrame.new(goal) * root.CFrame.Rotation
 							root.AssemblyLinearVelocity = Vector3.zero
 							root.AssemblyAngularVelocity = Vector3.zero
@@ -34674,10 +32752,10 @@ Private server travel needs teleport queue support]],
 							getgenv().releaseAimStance()
 						end
 						if not spec.raycastEnabled then
-							velocity.Velocity = toGoal.Unit * speed -- full 3-D direction, constant speed, no ramp
+							velocity.Velocity = toGoal.Unit * speed
 							return
 						end
-						local flat = Vector3.new(toGoal.X, 0, toGoal.Z) -- raycast on: horizontal only, height is held by PlatformStand / holdAboveWater
+						local flat = Vector3.new(toGoal.X, 0, toGoal.Z)
 						if flat.Magnitude > 0.001 then
 							velocity.Velocity = flat.Unit * speed + Vector3.new(0, climbBoost, 0)
 						else
@@ -34687,7 +32765,7 @@ Private server travel needs teleport queue support]],
 
 					local step = isMob and mobStep or cframeStep
 					connection = RunService.Heartbeat:Connect(function(dt)
-						-- stopped from outside (StopCurrentTween bumps Gen and already removed the movers) or replaced
+
 						if state.Gen ~= myGen or state.Conn ~= connection then
 							cleanup(false)
 							return
@@ -34700,7 +32778,6 @@ Private server travel needs teleport queue support]],
 					end)
 					state.Conn = connection
 
-					-- TweenToCFrame: height changes over VerticalTpStep (900) are hopped first, then the flight starts. smaller ones don't touch the stance
 					if not isMob and getgenv().stepVerticalTP then
 						local goalPosition = spec.cframe.Position + spec.offset
 						if math.abs(goalPosition.Y - root.Position.Y) > (getgenv().VerticalTpStep or 900) then
@@ -34730,9 +32807,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- entry points
-				-- TweenToCFrame. cfg: CFrame, Speed (60), Offset, TeleportOnClose (true), WalkOnWater (true), Noclip (true), MaxTime (20), StunHoldMax
-				-- StopDistance / TeleportDistance are accepted but unused (arrives at 1.2 frames of travel, snaps at 1.5)
 				local function tweenToCFrame(cfg)
 					cfg = cfg or {}
 					local cframe = cfg.CFrame
@@ -34756,9 +32830,6 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- TweenToMob and TweenToMob2 (TweenToMob2 adds BehindDistance and BossKey)
-				-- cfg: MobName ("Fishman Karate User"), Speed (70), Offset, Container (workspace), StopDistance (3), Raycast (true), WalkOnWater (true), BehindDistance (0),
-				-- TeleportOnClose (true), TeleportDistance (15), MaxTime (none), BossKey
 				local function mobTween(cfg, mobKind)
 					cfg = cfg or {}
 					return startEngine({
@@ -34788,7 +32859,6 @@ Private server travel needs teleport queue support]],
 					return mobTween(cfg, 2)
 				end
 
-				-- always in getgenv().__F2Tween, the public names only if nothing defined them before
 				getgenv().__F2Tween =
 					{ TweenToCFrame = tweenToCFrame, TweenToMob = tweenToMob, TweenToMob2 = tweenToMobAlt }
 
@@ -34805,10 +32875,8 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- m1 loops
 			do
-				-- the two attack loops all farms share. kill aura isn't a loop, it widens combatRange() and makes targetsInRange() return every npc around
-				-- PikaV2 counts as a sword ("Sword" in weaponNow). each loop just yields every frame while no farm is on or the weapon type doesn't match
+
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 				local loops = getgenv().__TensenFarmLoops
@@ -34817,8 +32885,6 @@ Private server travel needs teleport queue support]],
 					getgenv().__TensenFarmLoops = loops
 				end
 
-				-- fake m1 on block. targets with a settings key (Juzo / Roger / Mihawk, the selected npc, a player in Tween To Player) use bossFeint
-				-- (boss tab <Key>FeintOnBlock / <Key>FeintRetry), everything else uses farmFeint. true = don't hit now
 				local function feint(g, part, weaponType, index, animation)
 					local model = part and part.Parent
 					if model and g.bossKeyFor and g.bossFeint and g.bossKeyFor(model) then
@@ -34839,7 +32905,6 @@ Private server travel needs teleport queue support]],
 						or g.AutoFarmGearCyborg
 				end
 
-				-- true when any farm or boss flag is on
 				local function anyFlag(g)
 					return g.autofarm
 						or g.haki
@@ -34853,7 +32918,6 @@ Private server travel needs teleport queue support]],
 						or g.TweenToPlayer
 				end
 
-				-- combos: index sent to the server + animation name (same as the big mom module)
 				local meleeCombo = {
 					{ anim = "Punch1", index = 1 },
 					{ anim = "Punch2", index = 2 },
@@ -34873,7 +32937,6 @@ Private server travel needs teleport queue support]],
 					return events and events:FindFirstChild("CombatRegister")
 				end
 
-				-- the hit delay to use (boss or farm function, else HitWait)
 				local function hitDelay(g)
 					local fn = anyBoss(g) and g.bossHitDelay or g.farmHitDelay
 					if type(fn) == "function" then
@@ -34885,7 +32948,6 @@ Private server travel needs teleport queue support]],
 					return tonumber(g.HitWait) or 0.4
 				end
 
-				-- runs `step` in a loop until another startLoop with the same key replaces it
 				local function startLoop(key, step)
 					local token = {}
 					loops[key] = token
@@ -34904,7 +32966,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- melee
 				do
 					local combo = 1
 					local lastSwing = 0
@@ -34984,7 +33045,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- sword
 				do
 					local combo = 1
 					local lastSwing = 0
@@ -35075,9 +33135,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- kill aura weapon keeper
-				-- once a second: kill aura on (not fishing / storing a fruit / touring an npc) and something in range -> make sure the farm weapon is out
-				-- the pcall here is assumed to be the farm weapon equip, nothing else would equip for kill aura
 				local token = {}
 				loops["F2.KillAuraEquip"] = token
 				task.spawn(function()
@@ -35101,12 +33158,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- tween to npc / player
 			do
-				-- "Tween To NPC" and "Tween To Player" loops. they only chase, the m1 loops do the hitting and widen their reach for these two modes
-				-- both stand down while another farm runs. tween state = getgenv().__TensenTweenState, stop = getgenv().StopCurrentTween,
-				-- equip = getgenv().equipFarmWeapon (name is a guess), findNearestAlive, PvPTarget
-				-- the dump had two empty `if flag then end`, filled in as "stop our tween" (otherwise turning the toggle off leaves you flying at the last target)
+
 				local LocalPlayer = game:GetService("Players").LocalPlayer
 
 				local loops = getgenv().__TensenFarmLoops
@@ -35126,7 +33179,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- runs `step` every `interval` seconds until another startLoop with the same key replaces it
 				local function startLoop(key, interval, step)
 					local token = {}
 					loops[key] = token
@@ -35145,7 +33197,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- Tween To NPC
 				do
 					local running = false
 
@@ -35189,7 +33240,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- Tween To Player
 				local running = false
 				local targetName = nil
 
@@ -35251,10 +33301,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- buso keeper
 			do
-				-- "Keep Buso Haki on" (getgenv().Buso) and auto buso while a farm runs (BusoFarmAutoOn, on by default)
-				-- the big mom module has its own keeper for that fight, this one is for every other farm
+
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local LocalPlayer = Players.LocalPlayer
@@ -35271,7 +33319,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- buso bar fill 0..1, nil if it can't be read
 				getgenv().busoCharge = function()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. LocalPlayer.Name)
 					local bar = stats and stats:FindFirstChild(getgenv().BusoBarName or "BusoBar")
@@ -35287,7 +33334,6 @@ Private server travel needs teleport queue support]],
 					return math.clamp(value / maxValue, 0, 1)
 				end
 
-				-- true while the buso aura is on the character, nil with no character
 				getgenv().busoIsUp = function(character)
 					local char = character or LocalPlayer.Character
 					if not char or not char.Parent then
@@ -35296,7 +33342,6 @@ Private server travel needs teleport queue support]],
 					return char:FindFirstChild(LocalPlayer.Name .. "Buso") ~= nil
 				end
 
-				-- press haki (Events.Haki:FireServer("Buso")), at most once per BusoPressGap
 				getgenv().pressBuso = function(state)
 					if os.clock() - (getgenv().LastBusoPress or 0) < (getgenv().BusoPressGap or 1) then
 						return false
@@ -35318,7 +33363,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- a fighting farm is running (BusoFarmAutoOn = false turns this off)
 				getgenv().busoFarmActive = function()
 					if getgenv().BusoFarmAutoOn == false then
 						return false
@@ -35338,7 +33382,6 @@ Private server travel needs teleport queue support]],
 					return getgenv().Buso == true or getgenv().busoFarmActive()
 				end
 
-				-- every 0.3s: buso wanted and aura down -> press (unless the bar is under BusoRechargeFrac, then wait for it)
 				local token = {}
 				loops["F2.Buso"] = token
 				task.spawn(function()
@@ -35388,24 +33431,18 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- boss state
 			do
-				-- shared state and small helpers for Auto Juzo / Auto Roger / Auto Mihawk. all in getgenv() so the loops look them up when called
 
-				-- "killed this spawn window" flags, shared by the farm loop, the schedules, umiBossComingUp and BossStatusText. engagedAt = when the fight started
 				local state = getgenv().__TensenBossState
 				if type(state) ~= "table" then
 					state = { mihawkDone = false, rogerDone = false, engagedAt = nil }
 					getgenv().__TensenBossState = state
 				end
 
-				-- where the umi trips go. the farm loop falls back to this exact spot when it's nil. the default itself is my pick, the dump only reads it
 				if getgenv().UmiInstantCF == nil and CFrame then
 					getgenv().UmiInstantCF = CFrame.new(12512.18359375, 6.5736985206604, 2761.882080078125)
 				end
 
-				-- mihawk window: UTC+3, odd hours, open the first 900s. outside the window the done flag is cleared
-				-- returns untilOpen, secondsIntoHour, windowOpen
 				getgenv().MihawkSchedule = function()
 					local t = os.date("!*t")
 					local hour = (t.hour + 3) % 24
@@ -35421,7 +33458,6 @@ Private server travel needs teleport queue support]],
 					return 3600 - intoHour, intoHour, false
 				end
 
-				-- roger window: 5400s cycle on the UTC+3 clock, open the first 900s
 				getgenv().RogerSchedule = function()
 					local t = os.date("!*t")
 					local intoCycle = ((t.hour + 3) % 24 * 3600 + t.min * 60 + t.sec) % 5400
@@ -35432,7 +33468,6 @@ Private server travel needs teleport queue support]],
 					return 5400 - intoCycle, intoCycle, false
 				end
 
-				-- second sea only. true while a wanted umi boss (toggle on, not done yet) is in its window or opens within 180s
 				getgenv().umiBossComingUp = function()
 					if game.PlaceId ~= 7465136166 then
 						return false
@@ -35445,7 +33480,6 @@ Private server travel needs teleport queue support]],
 						or rogerWanted and (rogerUntil <= 180 or rogerOpen)
 				end
 
-				-- living npc called `name`? exact or case-insensitive substring, needs Health > 0 and a root part
 				getgenv().npcAlive = function(name)
 					local npcs = workspace:FindFirstChild("NPCs")
 					if not npcs then
@@ -35467,10 +33501,8 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- <key>AutoEquip (Juzo / Roger / Mihawk) pulls out the boss weapon, one equip at a time
-				-- assumed to be equipBossWeapon (WeaponTypeBoss), the dump only shows a pcall'd call
 				local equipBusy = false
-				-- equips the boss farm's weapon when its AutoEquip setting is on
+
 				getgenv().bossAutoEquip = function(key)
 					if getgenv()[key .. "AutoEquip"] == false then
 						return
@@ -35490,7 +33522,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- tween to juzo's island door
 				getgenv().TweenToJuzoEntrance = function()
 					getgenv().TweenToCFrame({
 						CFrame = CFrame.new(
@@ -35518,7 +33549,6 @@ Private server travel needs teleport queue support]],
 					})
 				end
 
-				-- tween to the umi spot (getgenv().UmiInstantCF)
 				getgenv().TweenToUmiForRogerandMihawk = function()
 					getgenv().TweenToCFrame({
 						CFrame = getgenv().UmiInstantCF,
@@ -35534,14 +33564,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- boss keys
 			do
-				-- per-boss settings that the boss tabs write ("Juzo" / "Roger" / "Mihawk" prefix)
-				--   bossKeyFor(model)          -> "Juzo" | "Roger" | "Mihawk" | "NPC" | "PvP" | nil (by name, NPC/PvP only while that tween mode is on)
-				--   bossTargetBlocking(model)  -> Blocking/Block child, Blocking/IsBlocking attribute, or an animation named *block* playing
-				--   bossFeint(part, weaponType, index, animation) -> if the target has a key with <Key>FeintOnBlock not false and it's blocking,
-				--       send a "swingsfx" swing with no damage and wait <Key>FeintRetry (default 5). true = don't hit now
-				-- the m1 loops skip the hit when bossFeint returns true. the big mom module has its own FeintOnBlock copy
 
 				getgenv().bossKeyFor = getgenv().bossKeyFor
 					or function(model)
@@ -35627,12 +33650,8 @@ Private server travel needs teleport queue support]],
 					end
 			end
 
-			-- boss farm
 			do
-				-- boss farm loop for Auto Juzo / Auto Roger / Auto Mihawk
-				-- every 0.5s: nothing on -> idle, fishing/merchant on -> idle, dead -> wait. roger/mihawk on and their umi window up (or already fighting)
-				-- -> go to umi, fight whoever is alive and not done. otherwise juzo -> go to his island, fight, loot wait, death wait
-				-- TweenToMob2 and the m1 loops do the fighting, this loop only decides where to be and when a fight starts / ends
+
 				local JUZO_ISLAND = Vector3.new(1770.34546, 36.0756149, -10659.0898)
 				local UMI_FALLBACK = Vector3.new(12512.18359375, 6.5736985206604, 2761.882080078125)
 
@@ -35645,7 +33664,7 @@ Private server travel needs teleport queue support]],
 				local token = {}
 				loops[KEY] = token
 
-				local phase = nil -- "Turtle" (to Juzo) | "Turtle_Fight" | "Umi" | "Umi_Fight" | nil
+				local phase = nil
 
 				local function stale()
 					return loops[KEY] ~= token
@@ -35666,7 +33685,6 @@ Private server travel needs teleport queue support]],
 					return getgenv().StopCurrentTween()
 				end
 
-				-- leave whatever phase we were in (stop the tween if one is running)
 				local function resetPhase()
 					if phase ~= nil then
 						phase = nil
@@ -35676,7 +33694,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- switch to a travel/fight phase: stop a running tween the first time
 				local function enterPhase(name)
 					if phase ~= name then
 						if tweenState().Enabled then
@@ -35686,14 +33703,12 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- loot wait after a boss dies (BossLootDwell, default 8s). BossLootDwelling tells the other loops to stay put
 				local function lootDwell()
 					getgenv().BossLootDwelling = true
 					task.wait(getgenv().BossLootDwell or 8)
 					getgenv().BossLootDwelling = false
 				end
 
-				-- one tick of the boss farm: picks Juzo, Roger or Mihawk and drives that fight
 				local function step()
 					local state = getgenv().__TensenBossState
 
@@ -35721,7 +33736,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- roger / mihawk first while their window is up or we're already on one
 					local umiMode = (getgenv().AutoRogerBoss or getgenv().AutoMihawkBoss)
 						and (getgenv().umiBossComingUp() or getgenv().UmiBossEngaged)
 					local umiPos = getgenv().UmiInstantCF and getgenv().UmiInstantCF.Position or UMI_FALLBACK
@@ -35729,7 +33743,7 @@ Private server travel needs teleport queue support]],
 					if umiMode then
 						local umiDist = (root.Position - umiPos).Magnitude
 						if umiDist > 150 then
-							-- not at Umi yet: travel
+
 							state.engagedAt = nil
 							enterPhase("Umi")
 							if not tweenState().Enabled then
@@ -35738,7 +33752,6 @@ Private server travel needs teleport queue support]],
 							return
 						end
 
-						-- at Umi
 						if not state.engagedAt then
 							state.engagedAt = tick()
 						end
@@ -35751,7 +33764,6 @@ Private server travel needs teleport queue support]],
 							and not state.rogerDone
 							and getgenv().npcAlive("Roger")
 
-						-- window open but the boss never showed up within 120s of arriving -> counts as done
 						local mihawkExpired = getgenv().AutoMihawkBoss
 							and mihawkWindowOpen
 							and not mihawkTarget
@@ -35772,7 +33784,7 @@ Private server travel needs teleport queue support]],
 						end
 
 						if mihawkTarget then
-							-- ---- Mihawk ("Hawk Eye")
+
 							getgenv().UmiBossEngaged = true
 							if phase ~= "Umi_Fight" and tweenState().Enabled then
 								stopTween()
@@ -35818,7 +33830,7 @@ Private server travel needs teleport queue support]],
 								phase = "Umi_Fight"
 							end
 						elseif rogerTarget then
-							-- ---- Roger
+
 							getgenv().UmiBossEngaged = true
 							if phase ~= "Umi_Fight" and tweenState().Enabled then
 								stopTween()
@@ -35858,9 +33870,9 @@ Private server travel needs teleport queue support]],
 								phase = "Umi_Fight"
 							end
 						else
-							-- nobody to fight right now
+
 							if not getgenv().umiBossComingUp() then
-								-- window over (or never wanted): release the Umi lock
+
 								state.engagedAt = nil
 								getgenv().UmiBossEngaged = false
 								resetPhase()
@@ -35874,7 +33886,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- ---- Juzo
 					if not getgenv().AutoJuzoBoss then
 						resetPhase()
 						return
@@ -35889,7 +33900,7 @@ Private server travel needs teleport queue support]],
 						return
 					end
 					if not getgenv().npcAlive("Juzo the Diamondback") then
-						-- at the island, waiting for him to spawn
+
 						enterPhase("Turtle")
 						if not tweenState().Enabled and juzoDist > 15 then
 							getgenv().TweenToJuzoEntrance()
@@ -35897,7 +33908,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- he is up: fight
 					if phase ~= "Turtle_Fight" and tweenState().Enabled then
 						stopTween()
 					end
@@ -35943,7 +33953,7 @@ Private server travel needs teleport queue support]],
 						return
 					end
 					if diedMidFight then
-						-- we died: wait for the respawn (no loot dwell), then regroup
+
 						getgenv().BossDeaths = (getgenv().BossDeaths or 0) + 1
 						log(
 							string.format(
@@ -36008,10 +34018,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- juzo re-tween
 			do
-				-- keeps the juzo chase tween going. does nothing unless getgenv().BossReTween is set (nothing sets it by default)
-				-- once a second while JuzoFighting: juzo alive, we're alive and the tween is idle (or BossReTweenAlways) -> restart the chase with the main loop's settings
+
 				local KEY = "F3.BossReTween"
 				local loops = getgenv().__TensenFarmLoops
 				if not loops then
@@ -36072,25 +34080,20 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- juzo fight helpers
 			do
-				-- two threads, only active while getgenv().JuzoFighting
-				--   F3.JuzoBackstep  taps S every frame (down, 0.1s, up)
-				--   F3.BossAutoBlock BossAutoBlock (default false): hold block while juzo plays an attack anim, max 5s
+
 				local loops = getgenv().__TensenFarmLoops
 				if not loops then
 					loops = {}
 					getgenv().__TensenFarmLoops = loops
 				end
 
-				-- key press through VirtualInputManager
 				local function sendKey(down, keyCode)
 					pcall(function()
 						game:GetService("VirtualInputManager"):SendKeyEvent(down, keyCode, false, game)
 					end)
 				end
 
-				-- juzo alive and playing an Action anim (over 0.4s long, weight over 0.1)
 				local function juzoAttacking()
 					local npcs = workspace:FindFirstChild("NPCs")
 					local juzo = npcs and npcs:FindFirstChild("Juzo the Diamondback")
@@ -36145,7 +34148,7 @@ Private server travel needs teleport queue support]],
 				local KEY = "F3.BossAutoBlock"
 				local token = {}
 				loops[KEY] = token
-				-- not sure about this one: the press/release calls look like sendKey with a fixed key. F is block in gpo, BossBlockKey (an Enum.KeyCode) overrides it
+
 				local function blockKey()
 					return getgenv().BossBlockKey or Enum.KeyCode.F
 				end
@@ -36174,21 +34177,14 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- mihawk dodge
 			do
-				-- hawk eye dodge
-				--   isHawkEyeCasting(model)  child named yoru/slash/stance/slice/barrage, or an Action anim (> 0.4s, weight > 0.1)
-				--   mihawkDodge()            dash 15 up / 18 behind hawk eye (every 0.6s max, within 120 studs, auto mihawk on)
-				--   mihawkWatchChild(child)  a new child with yoru/giant/slice/slash/thousand in the name triggers the dodge
-				--   F3.MihawkWatch           the hookup for mihawkWatchChild wasn't in the dump, this thread does it (existing children, then ChildAdded)
-				--                            while auto mihawk is on. MihawkChildDodge = false turns it off
+
 				local loops = getgenv().__TensenFarmLoops
 				if not loops then
 					loops = {}
 					getgenv().__TensenFarmLoops = loops
 				end
 
-				-- true while Mihawk is casting Hawk Eye
 				getgenv().isHawkEyeCasting = function(instance)
 					if not instance then
 						return false
@@ -36227,7 +34223,7 @@ Private server travel needs teleport queue support]],
 				end
 
 				local lastDodge = 0
-				-- dodges Mihawk's Hawk Eye by stepping out of the line (at most every 0.6s)
+
 				getgenv().mihawkDodge = function()
 					if not getgenv().AutoMihawkBoss then
 						return
@@ -36260,7 +34256,6 @@ Private server travel needs teleport queue support]],
 					root.AssemblyLinearVelocity = Vector3.zero
 				end
 
-				-- dodges when Mihawk adds a Hawk Eye effect
 				getgenv().mihawkWatchChild = function(child)
 					if not getgenv().AutoMihawkBoss then
 						return
@@ -36326,15 +34321,10 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- boss status text
 			do
-				-- BossStatusText(boss), boss = "Juzo" | "Mihawk" | "Roger". returns the line shown in each boss tab's Status paragraph ("off" when the toggle is off)
 
-				-- uses the shared done flags and schedules from boss state, so the farm loop's rogerDone / mihawkDone show up here. this definition is the one that sticks
+				local localPlayer = game:GetService("Players").LocalPlayer
 
-				local localPlayer = game:GetService("Players").LocalPlayer -- only used as .Character
-
-				-- same flags and schedule functions the boss farm loop uses
 				local function state()
 					return getgenv().__TensenBossState
 				end
@@ -36348,13 +34338,11 @@ Private server travel needs teleport queue support]],
 					return getgenv().MihawkSchedule()
 				end
 
-				-- m:ss
 				local function clock(seconds)
 					local total = math.max(0, math.floor(seconds))
 					return string.format("%d:%02d", math.floor(total / 60), total % 60)
 				end
 
-				-- status line shown on a boss tab (what the boss farm is doing or why it waits)
 				getgenv().BossStatusText = function(boss)
 					if
 						not (
@@ -36393,12 +34381,10 @@ Private server travel needs teleport queue support]],
 						and (bossModel:FindFirstChild("HumanoidRootPart") or bossModel.PrimaryPart)
 					local bossAlive = bossHumanoid and bossRoot and bossHumanoid.Health > 0
 
-					-- "fighting ..." line
 					local function fightingLine()
 						local studs = rootPart and (rootPart.Position - bossRoot.Position).Magnitude or -1
 						local blocking = getgenv().bossTargetBlocking and getgenv().bossTargetBlocking(bossModel)
 
-						-- not sure if the %s name should be npcName or `boss`, went with npcName. only affects the text
 						return string.format(
 							"fighting %s - %d studs away - HP %d/%d%s",
 							npcName,
@@ -36505,13 +34491,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.16 Hub / scrolls, haki, kaitun
-			-- ----------------------------------------------------------------
-
-			-- scroll helpers
 			do
-				-- helpers for "Auto Get Scroll" (getgenv().AutoWorldScroll, Lvl 325+, First Sea). shared with the loop through getgenv().__TensenF4
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -36524,7 +34504,6 @@ Private server travel needs teleport queue support]],
 					getgenv().__TensenF4 = F4
 				end
 
-				-- first sea place id. same id the status text uses for "First Sea"
 				local FIRST_SEA = 3978370137
 
 				function F4.log(message)
@@ -36536,9 +34515,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- Level() = the number in HUD.Main.Bars.Experience.Detail.Level, nil without the hud. only if nobody defined it
 				if type(getgenv().Level) ~= "function" then
-					-- player level read from the HUD, nil when not found
+
 					getgenv().Level = function()
 						local gui = localPlayer:FindFirstChildOfClass("PlayerGui")
 							or localPlayer:FindFirstChild("PlayerGui")
@@ -36564,7 +34542,6 @@ Private server travel needs teleport queue support]],
 					return ok and value or nil
 				end
 
-				-- character with a living humanoid and a root part
 				function F4.isAlive()
 					local character = localPlayer.Character
 					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -36572,7 +34549,6 @@ Private server travel needs teleport queue support]],
 					return (humanoid and humanoid.Health > 0 and root ~= nil and true) or false
 				end
 
-				-- world scrolls in the bag. Stats<Name>.Inventory.Inventory is a json string of {item = count}
 				local function rawScrollCount()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					local inventory = stats and stats:FindFirstChild("Inventory")
@@ -36593,7 +34569,6 @@ Private server travel needs teleport queue support]],
 					return tonumber(result["World Scroll"]) or 0
 				end
 
-				-- same count, cached for ScrollCountCache seconds (default 1). starts at -1 / time 0
 				local cachedCount, cachedAt = -1, 0
 				local function scrollCount()
 					if cachedCount >= 0 and tick() - cachedAt < (getgenv().ScrollCountCache or 1) then
@@ -36608,7 +34583,6 @@ Private server travel needs teleport queue support]],
 					getgenv().WorldScrollCount = scrollCount
 				end
 
-				-- still need a scroll?
 				local function scrollNeeded()
 					return scrollCount() < (tonumber(getgenv().ScrollWantCount) or 1)
 				end
@@ -36617,7 +34591,6 @@ Private server travel needs teleport queue support]],
 					getgenv().ScrollNeeded = scrollNeeded
 				end
 
-				-- level gate (ScrollMinLevel, default 325, <= 0 turns it off)
 				local function levelOk()
 					local minLevel = getgenv().ScrollMinLevel or 325
 					if minLevel <= 0 then
@@ -36632,7 +34605,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.placeOk = placeOk
 
-				-- all the checks at once (toggle on, first sea, level, still needed)
 				local function scrollEligible()
 					return getgenv().AutoWorldScroll == true and placeOk() and levelOk() and scrollNeeded()
 				end
@@ -36641,7 +34613,6 @@ Private server travel needs teleport queue support]],
 					getgenv().ScrollEligible = scrollEligible
 				end
 
-				-- a grab is running and its heartbeat is fresh (ScrollStaleMax, default 10s). the auto farm loop and the fruit storer check this
 				local function scrollHoldLive()
 					if getgenv().ScrollHold ~= true then
 						return false
@@ -36654,7 +34625,6 @@ Private server travel needs teleport queue support]],
 				F4.scrollHoldLive = scrollHoldLive
 				getgenv().ScrollHoldLive = scrollHoldLive
 
-				-- key held to pick it up (ScrollHoldKey, default LeftAlt)
 				local function holdKey()
 					local key = getgenv().ScrollHoldKey
 					if typeof(key) == "EnumItem" then
@@ -36663,14 +34633,12 @@ Private server travel needs teleport queue support]],
 					return Enum.KeyCode.LeftAlt
 				end
 
-				-- press / release a key through VirtualInputManager
 				local function sendKey(key, down)
 					pcall(function()
 						game:GetService("VirtualInputManager"):SendKeyEvent(down, key, false, game)
 					end)
 				end
 
-				-- the world scroll (workspace.Effects["World Scroll"], else workspace["World Scroll"])
 				local function findScroll()
 					local effects = workspace:FindFirstChild("Effects")
 					local worldScroll = effects and effects:FindFirstChild("World Scroll")
@@ -36681,7 +34649,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.findScroll = findScroll
 
-				-- how close you need to be (ScrollRange, default 18, capped by the prompt's MaxActivationDistance)
 				local function grabRange(prompt)
 					local range = getgenv().ScrollRange or 18
 					if prompt then
@@ -36695,7 +34662,6 @@ Private server travel needs teleport queue support]],
 					return range
 				end
 
-				-- the instance's ProximityPrompt (itself or first descendant)
 				local function findPrompt(instance)
 					if not instance then
 						return nil
@@ -36710,7 +34676,6 @@ Private server travel needs teleport queue support]],
 					return prompt
 				end
 
-				-- a part to measure against (the instance itself, else its first BasePart descendant)
 				local function basePartOf(instance)
 					if not instance then
 						return nil
@@ -36727,7 +34692,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.basePartOf = basePartOf
 
-				-- can the scroll be grabbed right now? returns ok, reason, gone
 				local function scrollPickable()
 					local effects = workspace:FindFirstChild("Effects")
 					local worldScroll = effects and effects:FindFirstChild("World Scroll")
@@ -36761,7 +34725,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.scrollPickable = scrollPickable
 
-				-- hold the key on the scroll until the bag count goes up. true if we got one
 				local function pickUpScroll()
 					local pickable, blockReason = scrollPickable()
 					if not pickable then
@@ -36822,7 +34785,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.pickUpScroll = pickUpScroll
 
-				-- within ScrollCampRange (default 25) of the camp spot WorldScrollCF
 				local function atCamp()
 					local character = localPlayer.Character
 					local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -36834,9 +34796,8 @@ Private server travel needs teleport queue support]],
 				end
 				F4.atCamp = atCamp
 
-				-- tween onto an instance (stops 4 studs short, tps when within 5). does nothing while another tween runs
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
-				-- moves the character straight onto an instance's part
+				local tweenState = getgenv().__TensenTweenState
+
 				local function moveOnto(instance)
 					local part = basePartOf(instance)
 					if not part then
@@ -36860,7 +34821,6 @@ Private server travel needs teleport queue support]],
 				end
 				F4.moveOnto = moveOnto
 
-				-- go to the camp spot. WorldScrollCF is set somewhere outside this code
 				local function tweenToWorldScroll()
 					local tween = getgenv().TweenToCFrame
 					if type(tween) ~= "function" or not getgenv().WorldScrollCF then
@@ -36879,12 +34839,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- auto get scroll
 			do
-				-- "Auto Get Scroll" thread (getgenv().AutoWorldScroll, Lvl 325+, First Sea)
-				-- camps the scroll spot, pauses the other farms while waiting (they answer with ScrollAckFarm / ScrollAckFish),
-				-- walks onto the scroll as soon as it spawns and holds ALT until the bag count goes up
-				-- the loop stops once the scroll is in the bag. ScrollHoldLive is only for the other loops
 
 				local F4 = getgenv().__TensenF4
 				local loops = getgenv().__TensenFarmLoops
@@ -36893,8 +34848,8 @@ Private server travel needs teleport queue support]],
 					getgenv().__TensenFarmLoops = loops
 				end
 
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
-				local stopTween = getgenv().StopCurrentTween -- hub tween stop
+				local tweenState = getgenv().__TensenTweenState
+				local stopTween = getgenv().StopCurrentTween
 
 				local function tween()
 					return tweenState or getgenv().__TensenTweenState
@@ -36907,8 +34862,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- added: WorldScrollCF isn't in the code. until it's set, remember where the first scroll showed up so camping has a spot.
-				-- getgenv().ScrollLearnSpot = false turns it off
 				local function learnSpot(scroll)
 					if getgenv().WorldScrollCF ~= nil or getgenv().ScrollLearnSpot == false then
 						return
@@ -36964,7 +34917,6 @@ Private server travel needs teleport queue support]],
 							getgenv().ScrollBlockReason = "pausing the other farms"
 							local waitStart = tick()
 
-							-- wait for the running farms to ack the pause (or ScrollAckWait / 15s, or the grab isn't wanted anymore)
 							repeat
 								getgenv().ScrollHeartbeat = tick()
 								task.wait(0.1)
@@ -37064,7 +35016,7 @@ Private server travel needs teleport queue support]],
 						end)
 
 						if not ok then
-							-- a failed step shouldn't leave the other farms paused
+
 							getgenv().GettingScroll = false
 							getgenv().ScrollHold = false
 							getgenv().ScrollHeartbeat = 0
@@ -37077,10 +35029,7 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- haki helpers
 			do
-				-- helpers for "Auto Haki" (getgenv().haki, Lvl 80+ and 25k peli: the yeti quest "Road to Armament" that unlocks buso)
-				-- shared with the haki loop through getgenv().__TensenF4
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -37106,8 +35055,6 @@ Private server travel needs teleport queue support]],
 					return localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:FindFirstChild("PlayerGui")
 				end
 
-				-- does the player have buso? checks Stats<Name>.Skills / Stats<Name>.Stats, then the character, then the hud
-				-- the hud is looked up in PlayerGui first, then in LocalPlayer
 				local function hasBusoHaki()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 
@@ -37212,7 +35159,6 @@ Private server travel needs teleport queue support]],
 					getgenv().hasBusoHaki = hasBusoHaki
 				end
 
-				-- peli on the hud, 0 if the label is missing
 				local function getPeli()
 					local gui = playerGui()
 					local hud = gui and gui:FindFirstChild("HUD")
@@ -37232,7 +35178,6 @@ Private server travel needs teleport queue support]],
 					getgenv().getPeli = getPeli
 				end
 
-				-- quest panel up and its Progress text mentions the yeti (FarmStatusText reads genv.IsOnYetiQuest)
 				local function isOnYetiQuest()
 					local gui = playerGui()
 					local quest = (gui and gui:FindFirstChild("Quest", true))
@@ -37257,8 +35202,6 @@ Private server travel needs teleport queue support]],
 					getgenv().IsOnYetiQuest = isOnYetiQuest
 				end
 
-				-- before a haki trip, make sure SpeedBypass isn't blocking tweens. false (and HakiBypassBlocks++) if it didn't clear
-				-- FishmanWaitBypass / FishmanFaceMouseOff come from the fishman route, without them it just returns true
 				getgenv().HakiTravelReady = function(label)
 					if getgenv().HakiClearBypass == false then
 						return true
@@ -37297,8 +35240,6 @@ Private server travel needs teleport queue support]],
 					return ready
 				end
 
-				-- "inside fishman island" = root Y below this. the real value isn't known, getgenv().FishmanInsideY can set it.
-				-- without it the check is skipped (nobody gets sent out of fishman)
 				local function insideFishman(root)
 					local limit = getgenv().FishmanInsideY
 					return root ~= nil and type(limit) == "number" and root.Position.Y < limit
@@ -37316,7 +35257,6 @@ Private server travel needs teleport queue support]],
 					return character ~= nil and humanoid ~= nil and humanoid.Health > 0
 				end
 
-				-- tween to the spot in front of the yeti, leaves fishman island first if we're in it
 				local function tweenToYetiSafePlace()
 					local cframe = CFrame.new(
 						-4253.10254,
@@ -37363,7 +35303,6 @@ Private server travel needs teleport queue support]],
 					getgenv().TweenToYetiSafePlace = tweenToYetiSafePlace
 				end
 
-				-- tween to the Road to Armament quest giver
 				local function tweenToHaki()
 					local cframe = CFrame.new(
 						-4248.22461,
@@ -37411,16 +35350,7 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- auto haki
 			do
-				-- "Auto Haki" thread (getgenv().haki, First Sea, Lvl 80 + 25k peli). one pass every 0.3s:
-				--   haki off              -> wait until it's on
-				--   already has buso      -> drop the tween, idle until haki is off or buso is gone
-				--   fishing/merchant on   -> wait for them
-				--   no yeti quest and (Lv < 80 or peli < 25000) -> let auto farm grind until it's enough or the quest shows up
-				--   panel shows another quest -> quit it (remote + the panel's Quit button)
-				--   no quest panel        -> walk to the quest giver, talk ("npcChat"), take "Road to Armament"
-				--   yeti quest running    -> yeti up: chase it with TweenToMob2 (m1 loops hit). not up: wait at the staging spot
 
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -37434,8 +35364,8 @@ Private server travel needs teleport queue support]],
 					getgenv().__TensenFarmLoops = loops
 				end
 
-				local tweenState = getgenv().__TensenTweenState -- hub tween state
-				local stopTween = getgenv().StopCurrentTween -- hub tween stop
+				local tweenState = getgenv().__TensenTweenState
+				local stopTween = getgenv().StopCurrentTween
 
 				local token = {}
 				loops[KEY] = token
@@ -37479,7 +35409,6 @@ Private server travel needs teleport queue support]],
 					return character ~= nil and humanoid ~= nil and humanoid.Health > 0
 				end
 
-				-- called once per pass before looking at npcs and before talking to the quest giver. probably the farm weapon equip, skipped if not defined
 				local function equipWeapon()
 					local fn = getgenv().equipFarmWeapon
 					if type(fn) == "function" then
@@ -37501,7 +35430,6 @@ Private server travel needs teleport queue support]],
 					return "not set"
 				end
 
-				-- the two "trip refused" waits (SpeedBypass negative so the tween didn't start): log, wait HakiBypassRetry (default 1s), retry next pass
 				local function refusedWait(text)
 					F4.log(string.format(text, bypassText(), getgenv().HakiBypassBlocks or 0))
 					task.wait(getgenv().HakiBypassRetry or 1)
@@ -37513,9 +35441,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- one pass of the loop. return = next pass
 				local function step()
-					-- switched off -> wait for it to come back on
+
 					if not getgenv().haki then
 						repeat
 							task.wait(0.5)
@@ -37523,7 +35450,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- already has Buso Haki
 					if hasBuso() then
 						if tween().Enabled then
 							stop()
@@ -37536,7 +35462,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- don't fight fishing / the merchant for the character
 					if getgenv().AutoFishing then
 						repeat
 							task.wait()
@@ -37556,7 +35481,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- not on the quest yet -> need Lv 80 and 25k peli first, auto farm gets them
 					if not F4.isOnYetiQuest() and ((level() or 0) < 80 or F4.getPeli() < 25000) then
 						if getgenv().autofarm then
 							local ready
@@ -37571,7 +35495,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- read the quest panel
 					local gui = localPlayer:FindFirstChildOfClass("PlayerGui")
 						or localPlayer:FindFirstChild("PlayerGui")
 					local quest = gui and gui:FindFirstChild("Quest", true)
@@ -37608,7 +35531,6 @@ Private server travel needs teleport queue support]],
 
 					local onYeti = string.find(string.lower(progress.Text or ""), "yeti") ~= nil
 
-					-- panel shows another quest -> quit it (remote, then the button's connections)
 					if visible and not onYeti then
 						if tween().Enabled then
 							stop()
@@ -37639,7 +35561,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- no quest panel -> take the quest
 					if not visible then
 						if F4.insideFishman(rootOf()) then
 							leaveFishman()
@@ -37684,13 +35605,12 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- the Yeti quest is running
 					if not onYeti then
 						return
 					end
 
 					if npcFolder:FindFirstChild("Yeti") then
-						-- chase the Yeti
+
 						if tween().Enabled then
 							return
 						end
@@ -37723,7 +35643,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- yeti not spawned -> wait at the staging spot
 					if tween().Enabled then
 						stop()
 					end
@@ -37786,10 +35705,7 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- kaitun scroll travel
 			do
-				-- kaitun hop: "Lvl 425 + scroll goes to second sea". first sea, auto farm and auto get scroll on, Lv 425+ with a world scroll
-				-- -> getgenv().KaitunTravelSecondSea(), at most once per 30s
 
 				local F4 = getgenv().__TensenF4
 				local loops = getgenv().__TensenFarmLoops
@@ -37845,25 +35761,12 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.17 Hub / auto fishing and merchant
-			-- ----------------------------------------------------------------
-
-			-- auto fishing + auto merchant (Fishing tab)
-			--   main loop: fishing, merchant trip, shop buying
-			--   rod: findRod, hasRod, equipRod, UnequipRod, atFishingSpot
-			--   travel: TweenToFishing, TweenToRodShop, tweenToMerchant, TweenToLeaveFishman
-			--   session: EndFishingSession, ForceClearFishingSession, fishing Action remote, ReleaseFishingHook, fishDebug, FishingInfo
-			--   merchant: MerchantReady, visit done / failed, MerchantShouldKeepGoing, stock id + loops, camera loop, shop gui + buying, marker
-			--   bait: current bait
-			-- guesses are marked "-- guess:"
 			do
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -37889,7 +35792,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- hub objects: tween state, tween stop, the options-table tween function
 				local function tweenState()
 					return getgenv().__TensenTweenState or { Enabled = false }
 				end
@@ -37900,7 +35802,7 @@ Private server travel needs teleport queue support]],
 					end
 				end
 				local warnedTween = false
-				-- calls getgenv().TweenToCFrame (warns once when it is missing)
+
 				local function tweenTo(opts)
 					local f = getgenv().TweenToCFrame
 					if type(f) ~= "function" then
@@ -37915,10 +35817,8 @@ Private server travel needs teleport queue support]],
 					return f(opts)
 				end
 
-				-- the toggle callbacks lost their "stop the tween" line, so the loop does it for its own tweens
 				local ownsTween = false
 
-				-- small helpers
 				local function describe(v)
 					if type(v) == "table" then
 						local parts = {}
@@ -37934,7 +35834,6 @@ Private server travel needs teleport queue support]],
 					return tostring(v)
 				end
 
-				-- short printable form of a fishing session key
 				local function shortKey(k)
 					if k == nil then
 						return "nil"
@@ -37946,8 +35845,7 @@ Private server travel needs teleport queue support]],
 					return s
 				end
 
-				-- turns a dropdown value (string, list or set) into a list
-				local function toList(value) -- list of names or {name = true}
+				local function toList(value)
 					local list = {}
 					if type(value) == "table" then
 						for k, v in pairs(value) do
@@ -37963,7 +35861,6 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- the player's inventory decoded from their stats, or nil
 				local function inventoryData()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					local inventory = stats
@@ -37981,7 +35878,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- how many `name` the inventory has (status text and the throw-refused log call getgenv().baitCount(name))
 				local function baitCount(name)
 					local data = inventoryData()
 					if not data then
@@ -38009,7 +35905,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().baitCount = getgenv().baitCount or baitCount
 
-				-- peli (money) read from the HUD, 0 when not found
 				local function peli()
 					local hud = localPlayer.PlayerGui:FindFirstChild("HUD")
 					local main = hud and hud:FindFirstChild("Main")
@@ -38021,7 +35916,6 @@ Private server travel needs teleport queue support]],
 					return tonumber((label.Text:gsub("[^%d]", ""))) or 0
 				end
 
-				-- debug line per block reason, rate limited
 				local function fishDebug(reason, fmt, ...)
 					getgenv().FishingBlockReason = reason
 					if getgenv().LogFishing == false then
@@ -38045,7 +35939,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().fishDebug = getgenv().fishDebug or fishDebug
 
-				-- fishing session
 				local function fishAction(action, sessionKey, actionKey)
 					local response
 					pcall(function()
@@ -38064,7 +35957,6 @@ Private server travel needs teleport queue support]],
 					return response
 				end
 
-				-- remove the BodyPosition etc. holding the hook (workspace.Effects["<name>'s hook"])
 				local function releaseFishingHook()
 					local released = false
 					pcall(function()
@@ -38106,7 +35998,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().ReleaseFishingHook = getgenv().ReleaseFishingHook or releaseFishingHook
 
-				-- close the session (Reel / HookReturning / Cancel) and clear the flags
 				local function endFishingSession()
 					getgenv().IsFishing = false
 					getgenv().FishingBusy = false
@@ -38142,7 +36033,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().EndFishingSession = getgenv().EndFishingSession or endFishingSession
 
-				-- force-closes a stuck fishing session with the last keys we know (or unequips the rod)
 				local function forceClearFishingSession()
 					getgenv().ForcedClears = (getgenv().ForcedClears or 0) + 1
 					getgenv().ReleaseFishingHook()
@@ -38175,8 +36065,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().ForceClearFishingSession = getgenv().ForceClearFishingSession or forceClearFishingSession
 
-				-- rod
-				-- a Tool with "rod" in the name
 				local function findRod(container)
 					if not container then
 						return nil
@@ -38189,7 +36077,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- (true, tool) if a rod is in the backpack, (true, nil, name) if the inventory json has one, false otherwise
 				local function hasRod()
 					local backpack = localPlayer:FindFirstChild("Backpack")
 					if backpack then
@@ -38210,7 +36097,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- puts the fishing rod in hand; true when it is held
 				local function equipRod()
 					local character = localPlayer.Character
 					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -38240,7 +36126,6 @@ Private server travel needs teleport queue support]],
 					return findRod(character) ~= nil
 				end
 
-				-- put the rod away for a trip (RodTravelHold stops the loop from pulling it out again before the fishing spot)
 				local function unequipRod(reason)
 					getgenv().RodTravelHold = true
 					local character = localPlayer.Character
@@ -38274,7 +36159,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().UnequipRod = getgenv().UnequipRod or unequipRod
 
-				-- true when within FishingSpotRange of the fishing spot (or no spot is set)
 				local function atFishingSpot()
 					local spot = getgenv().FishingSpotCF
 					if not spot then
@@ -38287,8 +36171,6 @@ Private server travel needs teleport queue support]],
 					return (spot.Position - root.Position).Magnitude <= (getgenv().FishingSpotRange or 25)
 				end
 
-				-- fishman exit
-				-- the exit portal inside is at Y = -2138 and the sea is around 0..30, so anything way below the surface is "inside". FishmanInsideY overrides it
 				local function insideY()
 					return tonumber(getgenv().FishmanInsideY) or -1000
 				end
@@ -38296,7 +36178,6 @@ Private server travel needs teleport queue support]],
 					return root ~= nil and root.Position.Y < insideY()
 				end
 
-				-- first sea only: tween to the exit portal inside fishman island and touch it until we're back above the threshold
 				local function tweenToLeaveFishman()
 					local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
 					if not root or not isInsideFishman(root) then
@@ -38318,7 +36199,7 @@ Private server travel needs teleport queue support]],
 						-0.098748
 					)
 					local inner = CFrame.new(8585.81641, -2136.12305, -17087.8145)
-					-- touches the Fishman portal part
+
 					local function touchPortal()
 						local fishman = workspace:FindFirstChild("Fishman")
 						local part = fishman and (fishman:FindFirstChild("Part2") or fishman:FindFirstChild("Part"))
@@ -38353,7 +36234,7 @@ Private server travel needs teleport queue support]],
 						r = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
 					until not (tweenState().Enabled and r and isInsideFishman(r))
 					if not r or isInsideFishman(r) then
-						-- guess: the original probably hands off to TweenAboveFishman here (not in the dump), callers retry every second instead
+
 						return
 					end
 					stopTween()
@@ -38384,8 +36265,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().TweenToLeaveFishman = getgenv().TweenToLeaveFishman or tweenToLeaveFishman
 
-				-- travel
-				-- TweenToFishing: sets FishingSpotCF for this place, leaves fishman if needed, tweens to the spot
 				local function tweenToFishing()
 					local cframe
 					if game.PlaceId == 7465136166 then
@@ -38521,8 +36400,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().TweenToFishing = getgenv().TweenToFishing or tweenToFishing
 
-				-- guess: the per-place rod shop spot (RodShopCF / RodShopHere) isn't in the dump, so it's taken from the workspace.BuyableItems
-				-- "Fishing Rod" model (the loop itself uses getClosestShop("Fishing Rod") to buy)
 				local function rodShopModel()
 					local f = getgenv().getClosestShop
 					if not f then
@@ -38534,7 +36411,7 @@ Private server travel needs teleport queue support]],
 					end
 					return nil
 				end
-				-- true when the rod shop's position is known (looks it up the first time)
+
 				local function rodShopHere()
 					if getgenv().RodShopCF ~= nil then
 						return true
@@ -38549,7 +36426,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().RodShopHere = getgenv().RodShopHere or rodShopHere
 
-				-- travels to the rod shop (leaving Fishman Island first when needed)
 				local function tweenToRodShop()
 					if not getgenv().RodShopHere() then
 						return
@@ -38608,13 +36484,12 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().TweenToRodShop = getgenv().TweenToRodShop or tweenToRodShop
 
-				-- merchant helpers
 				local function merchantMarker()
 					local guider = ReplicatedStorage:FindFirstChild("CompassGuider")
 					return guider and guider:FindFirstChild("Traveling Merchant")
 				end
 
-				local function merchantGuiMarker() -- PlayerGui.Compass.Compass.Guiders["Traveling Merchant"] (hud arrow, shown when the merchant is out and on screen)
+				local function merchantGuiMarker()
 					local compass = localPlayer.PlayerGui:FindFirstChild("Compass")
 					return compass
 						and compass:FindFirstChild("Compass")
@@ -38622,7 +36497,6 @@ Private server travel needs teleport queue support]],
 						and compass.Compass.Guiders:FindFirstChild("Traveling Merchant")
 				end
 
-				-- restock counter, one id per 30 min (UTC). guess: the real anchor date isn't known, any half-hour aligned one works since only changes matter
 				local STOCK_ANCHOR = { year = 2024, month = 1, day = 1, hour = 0, min = 0, sec = 0 }
 				local function getCurrentMerchantStockId()
 					local elapsed = os.time(os.date("!*t")) - os.time(STOCK_ANCHOR)
@@ -38648,7 +36522,7 @@ Private server travel needs teleport queue support]],
 					getgenv().AlreadyGoToMerchant = true
 					getgenv().MerchantRetryAt = 0
 				end
-				-- counts a failed merchant visit and waits MerchantRetryDelay before the next one
+
 				local function merchantVisitFailed(why)
 					getgenv().MerchantFails = (getgenv().MerchantFails or 0) + 1
 					getgenv().MerchantRetryAt = tick() + (getgenv().MerchantRetryDelay or 60)
@@ -38662,7 +36536,6 @@ Private server travel needs teleport queue support]],
 					)
 				end
 
-				-- keep re-tweening while the merchant is still far (and the trip hasn't gone over MerchantTravelMax)
 				local function merchantShouldKeepGoing(marker)
 					if not marker then
 						return false
@@ -38688,7 +36561,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().MerchantShouldKeepGoing = getgenv().MerchantShouldKeepGoing or merchantShouldKeepGoing
 
-				-- head to the merchant (rod away, tween to the CompassGuider marker)
 				local function tweenToMerchant()
 					if getgenv().EndFishingSession then
 						pcall(getgenv().EndFishingSession)
@@ -38744,7 +36616,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- the merchant shop GUI, or nil
 				local function findShopGui()
 					local playerGui = localPlayer:FindFirstChild("PlayerGui")
 					if not playerGui then
@@ -38764,7 +36635,7 @@ Private server travel needs teleport queue support]],
 					end
 					return result == true
 				end
-				-- clicks a GUI button (firesignal, else its connections); true when it could
+
 				local function clickButton(button)
 					if not button then
 						return false
@@ -38782,7 +36653,7 @@ Private server travel needs teleport queue support]],
 					end
 					return true
 				end
-				-- the shop GUI button for an item (names compared without spaces, dashes and quotes)
+
 				local function findItemButton(name, gui)
 					local shopGui = gui or findShopGui()
 					if not shopGui or not guiEnabled(shopGui) then
@@ -38850,7 +36721,6 @@ Private server travel needs teleport queue support]],
 					return data and tonumber(data[name]) or 0
 				end
 
-				-- buy one item over and over (until it's out / MerchantBuyMax / MerchantBuyTime / MerchantBuyFails clicks with nothing)
 				local function buyItem(name, gui)
 					local startCount = itemCount(name)
 					local bought = 0
@@ -38878,7 +36748,7 @@ Private server travel needs teleport queue support]],
 						local started = tick()
 						while tick() - started < 1.5 do
 							task.wait(0.1)
-							-- not sure: the original stops buying on some check here, the shop gui being closed fits best
+
 							if not (gui and gui.Parent and guiEnabled(gui)) then
 								shopGone = true
 								break
@@ -38925,7 +36795,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- the actual merchant visit
 				local function visitMerchant()
 					getgenv().MerchantTravelStart = tick()
 					local arrived = false
@@ -38950,7 +36819,7 @@ Private server travel needs teleport queue support]],
 						getgenv().AlreadyTweenFishing = false
 						return
 					end
-					-- wait for the merchant NPC model to stream in
+
 					local npc = nil
 					local started = tick()
 					local timedOut = false
@@ -39049,7 +36918,7 @@ Private server travel needs teleport queue support]],
 								end
 							end
 							task.wait(0.5)
-							pcall(function() -- close the shop window
+							pcall(function()
 								local close = gui
 									and (
 										gui:FindFirstChild("Close", true)
@@ -39078,7 +36947,7 @@ Private server travel needs teleport queue support]],
 								end
 							end)
 							if opened then
-								-- this is the success path, without saving the visit the loop would keep driving back to the merchant
+
 								merchantVisitDone()
 							else
 								merchantVisitFailed("shop GUI never opened")
@@ -39091,7 +36960,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- bait
 				local function currentBait()
 					local data = inventoryData() or {}
 					local wanted = {}
@@ -39116,8 +36984,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().__TensenCurrentBait = currentBait
 
-				-- guess: where the line goes. the real goal function isn't in the dump, so root position + LookVector * FishingCastDistance.
-				-- getgenv().FishingCastGoal = function(root) ... end overrides it
 				local function castGoal(root)
 					local custom = getgenv().FishingCastGoal
 					if type(custom) == "function" then
@@ -39128,7 +36994,7 @@ Private server travel needs teleport queue support]],
 					end
 					local goal = root.Position
 						+ root.CFrame.LookVector * (tonumber(getgenv().FishingCastDistance) or 40)
-					-- the hook's BodyPosition only has Y force, so the goal Y is the float height: water surface if the hub knows it
+
 					local surface = getgenv().waterSurfaceY and getgenv().waterSurfaceY()
 					if type(surface) == "number" then
 						goal = Vector3.new(goal.X, surface, goal.Z)
@@ -39136,7 +37002,6 @@ Private server travel needs teleport queue support]],
 					return goal
 				end
 
-				-- report on the fishing loop state
 				local function fishingInfo()
 					local character = localPlayer.Character
 					local text = string.format(
@@ -39167,7 +37032,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().FishingInfo = getgenv().FishingInfo or fishingInfo
 
-				-- true when a fishing splash sound is playing on the bobber
 				local function soundsOn(root)
 					if not root then
 						return false
@@ -39181,7 +37045,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- stock bookkeeping loops and the merchant camera loop
 				spawnLoop("MerchantStockId", function(alive)
 					while alive() do
 						task.wait(0.3)
@@ -39220,7 +37083,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- main loop
 				spawnLoop("FishingMerchant", function(alive)
 					while alive() do
 						task.wait()
@@ -39310,7 +37172,6 @@ Private server travel needs teleport queue support]],
 								return
 							end
 
-							-- merchant trip
 							local guiMarker = merchantGuiMarker()
 							if getgenv().AutoMerchant then
 								if isInsideFishman(root) then
@@ -39367,7 +37228,6 @@ Private server travel needs teleport queue support]],
 								return
 							end
 
-							-- rod
 							if not hasRod() then
 								if getgenv().CraftingTrip then
 									return
@@ -39436,7 +37296,6 @@ Private server travel needs teleport queue support]],
 							end
 							task.wait(0.15)
 
-							-- travel to the spot
 							if not getgenv().AlreadyTweenFishing then
 								if getgenv().CraftingTrip then
 									return
@@ -39541,7 +37400,6 @@ Private server travel needs teleport queue support]],
 								return
 							end
 
-							-- cast
 							local character = localPlayer.Character
 							local root = character and character:FindFirstChild("HumanoidRootPart")
 							local humanoid = character and character:FindFirstChild("Humanoid")
@@ -39608,7 +37466,7 @@ Private server travel needs teleport queue support]],
 											)
 										)
 									end
-									task.spawn(function() -- pin the hook at the goal
+									task.spawn(function()
 										local effects = workspace:FindFirstChild("Effects")
 										local hook = effects and effects:WaitForChild(localPlayer.Name .. "'s hook", 3)
 										if hook then
@@ -39620,7 +37478,7 @@ Private server travel needs teleport queue support]],
 											hook.AssemblyLinearVelocity = Vector3.zero
 										end
 									end)
-									-- guess: "Landed" gets a few retries (the log says "Landed after %d try(s)" but the retry loop wasn't there)
+
 									local landed, accepted, sound = false, false, false
 									local replyText = "no reply yet"
 									local tries = 0
@@ -39727,7 +37585,6 @@ Private server travel needs teleport queue support]],
 								end
 							end
 
-							-- wait for the bite and reel
 							if not findRod(character) then
 								getgenv().EndFishingSession()
 								return
@@ -39818,23 +37675,11 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.18 Hub / fruit manager
-			-- ----------------------------------------------------------------
-
-			-- fruit manager (Fruit tab: Auto Store Fruit / Store Every Fruit / Drop Unlisted / Drop On Fail)
-			--   pass: store or drop every wanted fruit, pauses fishing through FruitHold
-			--   nextFruit, classify, drop cooldown, storeFruit, dropFruit, after-fail / unlisted handling, backpack/character watcher
-			-- the big mom module has its own store loop and helpers (fruitNameSet, findFruitTool, noteFruitStoreFail, ...), reused here
-			-- the dump stops where the store call starts. the remote call + check below is the same as big mom's AutoStore
-			-- (FruitStorage:InvokeServer(true) with the tool in hand, then check it left the bag)
-			-- guess: the toggle callbacks that started a pass are lost, a slow poll (AutoStoreRate) does it instead
 			do
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -39860,7 +37705,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- turns a dropdown value (string, list or set) into a list
 				local function toList(value)
 					local list = {}
 					if type(value) == "table" then
@@ -39877,9 +37721,9 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				local failedNames = {} -- lower-case fruit name -> true (store failed)
-				local dropState = {} -- lower-case fruit name -> { count, at }
-				local droppedAt = {} -- lower-case front name -> tick() of the last unlisted drop
+				local failedNames = {}
+				local dropState = {}
+				local droppedAt = {}
 
 				local function fails()
 					local t = getgenv().FruitStoreFails
@@ -39894,7 +37738,6 @@ Private server travel needs teleport queue support]],
 					return getgenv().AutoStoreFruit == true or getgenv().DropUnlistedFruit == true
 				end
 
-				-- (is it a fruit to store, its name)
 				local function classify(tool)
 					local front = getgenv().FruitFrontName(tool.Name)
 					if not front then
@@ -39916,7 +37759,6 @@ Private server travel needs teleport queue support]],
 					return false, front
 				end
 
-				-- true when this fruit may be dropped again (DropFruitCooldown passed)
 				local function dropAllowed(key)
 					local state = dropState[key]
 					if not state then
@@ -39928,7 +37770,6 @@ Private server travel needs teleport queue support]],
 					return tick() - state.at > (getgenv().DropFruitCooldown or 1)
 				end
 
-				-- (tool, name, drop it?, unlisted?)
 				local function nextFruit()
 					local character = localPlayer.Character
 					local backpack = localPlayer:FindFirstChildOfClass("Backpack")
@@ -39965,7 +37806,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- put the fruit in hand, call the storage remote, check it left the bag (the end part is rebuilt)
 				local function storeFruit(tool)
 					local name = tool.Name
 					local character = localPlayer.Character
@@ -40030,7 +37870,7 @@ Private server travel needs teleport queue support]],
 						)
 						return false
 					end
-					-- rebuilt part, see the top of this section
+
 					local ok, result = pcall(function()
 						return events.FruitStorage:InvokeServer(true)
 					end)
@@ -40057,7 +37897,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- take the fruit out of the bag with Events.Tools:InvokeServer("drop", tool)
 				local function dropFruit(tool)
 					local name = tool.Name
 					local character = localPlayer.Character
@@ -40136,7 +37975,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- unlisted -> drop. failed store -> remember it and (DropFruitOnFail) drop it, give up after DropFruitMaxTries
 				local function handleDrop(tool, front, unlisted)
 					local name = tool.Name
 					local key = string.lower(front or name)
@@ -40168,7 +38006,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- one pass over the bag
 				local function runPass()
 					if not enabled() then
 						return 0
@@ -40278,7 +38115,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().__TensenFruitPass = runPass
 
-				-- a tool landing in the backpack / character starts a pass
 				local function onChild(child)
 					if getgenv().FruitWatch == false then
 						return
@@ -40315,7 +38151,7 @@ Private server travel needs teleport queue support]],
 					container.ChildAdded:Connect(onChild)
 				end
 				local watched = {}
-				-- watches the backpack so new fruit tools get recorded
+
 				local function watchPlayer()
 					local backpack = localPlayer:FindFirstChildOfClass("Backpack")
 					if backpack and not watched[backpack] then
@@ -40340,7 +38176,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- guess: the toggles used to start a pass themselves, poll instead
 				spawnLoop("FruitPoll", function(alive)
 					while alive() do
 						task.wait(getgenv().AutoStoreRate or 5)
@@ -40351,18 +38186,9 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.19 Hub / auto stats, bait, sell fish, titles, ads
-			-- ----------------------------------------------------------------
-
-			-- auto add stats (Stats tab)
-			-- five `while task.wait(0.1) do if getgenv().AddX then addX() end end` loops (Strength, Stamina, Defense, Gun, Sword). the bodies were
-			-- the same except the row name and the *Limit setting, so it's one function now: press Statistics > Main > Stats.<Stat>.Add while
-			-- AvailableSP > 0 and <Stat>.Amount is under the limit (0 = no limit)
 			do
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- starting a loop replaces its token, so an older copy stops at its next check
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -40386,7 +38212,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- { flag, limit setting, row name in Statistics.Main.Stats }
 				local STATS = {
 					Strength = { flag = "AddStrength", limit = "StrengthLimit", row = "Strength" },
 					Stamina = { flag = "AddStamina", limit = "StaminaLimit", row = "Stamina" },
@@ -40395,7 +38220,6 @@ Private server travel needs teleport queue support]],
 					Sword = { flag = "AddSword", limit = "SwordLimit", row = "SwordMastery" },
 				}
 
-				-- adds points to a stat through the Statistics GUI buttons
 				local function addStat(def)
 					local statistics = localPlayer.PlayerGui:FindFirstChild("Statistics")
 					if not statistics then
@@ -40457,20 +38281,12 @@ Private server travel needs teleport queue support]],
 				end
 			end
 
-			-- auto buy common bait / auto sell fish / auto equip best fishing title / auto watch ads
-			--   BuyBait   buy when under LowerThan, nearest "Common Fish Bait" shop
-			--   SellFish  sell the picked fish one by one until peli >= 1,000,000
-			--   AutoTitle equip the best of Godly / Master / Skilled / Novice Fisherman
-			--   AutoAds   open the shop module's ad shop and press every ad button
-			-- AdProducts / AdPlacements / AdProductFallback aren't in the code, so only the module/gui path (ClaimAdsByModule) can work.
-			-- that's why AdUseModule gets turned on when nobody set it (guess, the real default isn't known)
 			do
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -40487,7 +38303,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- peli in HUD.Main.Peli.TextLabel
 				local function peli()
 					local hud = localPlayer.PlayerGui:FindFirstChild("HUD")
 					local main = hud and hud:FindFirstChild("Main")
@@ -40499,7 +38314,6 @@ Private server travel needs teleport queue support]],
 					return tonumber((label.Text:gsub("[^%d]", ""))) or 0
 				end
 
-				-- inventory json ({["Common Fish Bait"] = 12, ...}) is in ReplicatedStorage.Stats<Name>.Inventory.Inventory
 				local function inventoryData()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					local inventory = stats
@@ -40517,7 +38331,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- buy bait
 				local function getClosestShop(name)
 					local buyableItems = workspace:FindFirstChild("BuyableItems")
 					if not buyableItems then
@@ -40551,7 +38364,6 @@ Private server travel needs teleport queue support]],
 					return data["Common Fish Bait"] or 0
 				end
 
-				-- buys common bait when we have fewer than LowerThan
 				local function buyBaitIfLow()
 					local count = commonBaitCount()
 					local lowerThan = getgenv().LowerThan or 10
@@ -40570,7 +38382,6 @@ Private server travel needs teleport queue support]],
 					ReplicatedStorage:WaitForChild("Events"):WaitForChild("Shop"):InvokeServer(shop, amount)
 				end
 
-				-- same gate as the original (`AutoFishing and BuyBait or AutoMerchant`)
 				spawnLoop("BuyBait", function(alive)
 					while alive() do
 						task.wait(1)
@@ -40580,8 +38391,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- sell fish
-				-- picked fish that are actually in the inventory
 				local function sellableFish()
 					local data = inventoryData()
 					local list = {}
@@ -40598,7 +38407,6 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- sells the picked fish one by one
 				local function sellFish()
 					local list = sellableFish()
 					if not list or #list == 0 then
@@ -40624,7 +38432,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- auto title
 				local function equipBestFishingTitle()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					local titles = stats and stats:FindFirstChild("Titles")
@@ -40661,7 +38468,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- auto ads
 				local function clickButton(button)
 					if not button then
 						return false
@@ -40680,9 +38486,8 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- client Shop module, required on first use
 				local shopModule
-				-- the shop module (required once), or nil
+
 				local function getShopModule()
 					if shopModule == nil then
 						shopModule = false
@@ -40700,7 +38505,6 @@ Private server travel needs teleport queue support]],
 					return shopModule or nil
 				end
 
-				-- the Button of every entry in PlayerGui.Shop.Main.List.ADShop
 				local function adButtons()
 					local buttons = {}
 					pcall(function()
@@ -40722,7 +38526,6 @@ Private server travel needs teleport queue support]],
 					return buttons
 				end
 
-				-- claims every ad reward through the shop module; true when any were claimed
 				local function claimAdsByModule()
 					local module = getShopModule()
 					if not module then
@@ -40753,9 +38556,8 @@ Private server travel needs teleport queue support]],
 					getgenv().ClaimAdsByModule = claimAdsByModule
 				end
 
-				-- product id for an ad placement (Products module :GetProductIdByPlace, else AdProductFallback)
 				local productsModule
-				-- product id of the ad for a place (from the game module, else AdProductFallback)
+
 				local function adProductId(place)
 					if productsModule == nil then
 						pcall(function()
@@ -40779,7 +38581,6 @@ Private server travel needs teleport queue support]],
 					return tonumber(id) or (getgenv().AdProductFallback or {})[place]
 				end
 
-				-- claims one ad reward; true when the call went through
 				local function claimAd(place)
 					local productId = adProductId(place)
 					local placement = (getgenv().AdPlacements or {})[place]
@@ -40798,7 +38599,6 @@ Private server travel needs teleport queue support]],
 					getgenv().ClaimAd = claimAd
 				end
 
-				-- guess: the tables above don't exist, without AdUseModule the loop below has nothing to claim
 				if getgenv().AdUseModule == nil then
 					getgenv().AdUseModule = true
 				end
@@ -40832,17 +38632,8 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- ----------------------------------------------------------------
-			-- 4.20 Hub / tween to island
-			-- ----------------------------------------------------------------
-
-			-- tween to island (Tween tab)
-			-- loop: while StartTweenIsland and CurrentIsland -> TweenToCFrame to the island until it's off. the island resolver was a local in the loader,
-			-- the same one is already in TPToIsland so it's copied here
-			-- the real Select Island callback also did a single-pick filter: CurrentIsland = keepSinglePick(value, CurrentIsland, <island names>)
-			-- logGround was only debug output, it's a no-op here
 			do
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
+
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -40868,7 +38659,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- island name -> cframe to stand at, and how it was found
 				local function resolveIslandTarget(name)
 					local islands = workspace:FindFirstChild("Islands")
 					if not islands then
@@ -40896,7 +38686,7 @@ Private server travel needs teleport queue support]],
 						local lift = getgenv().GroundRayLift or 3
 						local floorUnder = getgenv().FloorUnder
 						if floorUnder then
-							-- 1) straight down from just above the pivot
+
 							local hitPosition = floorUnder(
 								pivot.Position + Vector3.new(0, 2, 0),
 								{ Include = { island }, Drop = rayDrop }
@@ -40904,7 +38694,7 @@ Private server travel needs teleport queue support]],
 							if hitPosition then
 								return CFrame.new(hitPosition + Vector3.new(0, lift, 0)), "island ground"
 							end
-							-- 2) straight down from above the island's top, over the pivot and over the box center
+
 							for _, origin in ipairs({ pivot.Position, boxCFrame.Position }) do
 								local topHit = floorUnder(
 									Vector3.new(origin.X, topY, origin.Z),
@@ -40916,7 +38706,7 @@ Private server travel needs teleport queue support]],
 							end
 						end
 					end
-					-- 3) nothing to raycast against yet: stand at the pivot, raised above the sea if it's under it
+
 					local position = pivot.Position
 					local waterSurfaceY = getgenv().waterSurfaceY and getgenv().waterSurfaceY()
 					local airHover = getgenv().IslandAirHover or 30
@@ -40943,7 +38733,7 @@ Private server travel needs teleport queue support]],
 						task.wait()
 						if not getgenv().StartTweenIsland then
 							if startedByUs and tweenState().Enabled and getgenv().StopCurrentTween then
-								-- the toggle callback's "stop the tween" is lost, so stop our own tween here
+
 								pcall(getgenv().StopCurrentTween)
 							end
 							startedByUs = false
@@ -40993,13 +38783,6 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- movement + protection tab loops
-			--   Infinite Jump            space held / JumpRequest in the air -> geppo/stamina trigger + upward velocity FakeGeppoPower
-			--   Anti Ragdoll / Knockback Heartbeat step
-			--   Fix Stuck Climb Noclip
-			--   Dash tab                 No/Spoof Dash Cooldown, Dash Cooldown (ms), No Grab Cooldown, No Climb Cooldown, Air Dash, Air Dash On Ground, Custom Dash
-			-- guesses (marked): dashCdCustom() == SpoofDashCooldown on, airDashEffectModule() found like the hub's scanAirDashFX.
-			-- ClimbNoclipGroups isn't in the code, so the climb fix does nothing until a table is set
 			do
 				local Players = game:GetService("Players")
 				local RunService = game:GetService("RunService")
@@ -41007,7 +38790,6 @@ Private server travel needs teleport queue support]],
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -41027,7 +38809,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- one connection per load, the older copy goes idle once a newer load takes its token
 				local function guard(name)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -41050,11 +38831,10 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- infinite jump
 				do
 					local alive = guard("InfiniteJump")
 					local spaceHeld = false
-					-- fake geppo: on a jump in the air, fires Geppo so you go up again
+
 					local function jump(fromJumpRequest)
 						if not alive() then
 							return
@@ -41119,7 +38899,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- anti ragdoll + anti knockback
 				do
 					local alive = guard("AntiRagdollKnockback")
 					local lastWalkSpeed = 16
@@ -41228,7 +39007,7 @@ Private server travel needs teleport queue support]],
 								getgenv().StunsCleared = (getgenv().StunsCleared or 0) + 1
 							end
 							pcall(function()
-								-- the original only checks for attribute support here, attributes exist in this client
+
 								if character:GetAttribute("Stun") == true then
 									character:SetAttribute("Stun", false)
 								end
@@ -41277,7 +39056,6 @@ Private server travel needs teleport queue support]],
 					end)
 				end
 
-				-- fix stuck climb noclip
 				spawnLoop("ClimbNoclipFix", function(alive)
 					local since = nil
 					while alive() do
@@ -41345,17 +39123,14 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- dash tab
-				-- guess: the Dash Cooldown slider says "Needs Spoof Dash Cooldown on"
 				if not getgenv().dashCdCustom then
 					getgenv().dashCdCustom = function()
 						return getgenv().SpoofDashCooldown == true
 					end
 				end
 
-				-- guess: the "...Dash" ModuleScript in ReplicatedStorage.Effects.DevilFruits.<AirDashEffectName> (same place scanAirDashFX looks)
 				if not getgenv().airDashEffectModule then
-					-- the effect module for the selected air-dash effect, or nil
+
 					getgenv().airDashEffectModule = function()
 						local name = getgenv().AirDashEffectName
 						if not name or name == "None" or name == "" then
@@ -41377,7 +39152,7 @@ Private server travel needs teleport queue support]],
 				end
 
 				if not getgenv().doAirDash then
-					-- air dash: plays the dash effect and pushes the character forward; true when it dashed
+
 					getgenv().doAirDash = function()
 						local now = os.clock()
 						if now - (getgenv().LastAirDash or 0) < (getgenv().AirDashCooldown or 0.08) then
@@ -41464,14 +39239,13 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- wrap PC_Activate of Backpack.InputCallbacks.<name> so dash / grab cooldowns can be removed or changed
 				local hooked = setmetatable({}, { __mode = "k" })
 				local function setField(handler, field, value)
 					pcall(function()
 						handler[field] = value
 					end)
 				end
-				-- wraps one of the game's move modules (dash) to add air/ground/custom dash and no cooldown
+
 				local function hookMove(name, field, kind)
 					local backpack = localPlayer:FindFirstChildOfClass("Backpack")
 					local callbacks = backpack and backpack:FindFirstChild("InputCallbacks")
@@ -41490,7 +39264,7 @@ Private server travel needs teleport queue support]],
 					if hooked[result] == original then
 						return
 					end
-					-- the wrapper put around the move handler
+
 					local function wrapped(handler, ...)
 						if kind == "dash" then
 							local airOrCustom = getgenv().AirDash == true
@@ -41542,7 +39316,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().__TensenHookMove = hookMove
 
-				-- keeps the hooks in and the cooldown fields cleared
 				local alive = guard("MoveCooldowns")
 				local lastRehook = 0
 				RunService.Heartbeat:Connect(function()
@@ -41596,18 +39369,12 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- auto trade (Trade tab, the guis only exist in the trade place)
-			--   alt loop   request a trade with the main, wait for TradeGUI, add the picked items, accept, wait until it closes
-			--   main loop  accept the pending trade, add the "main sends back" items, accept, wait
-			-- tradeStockFor(isMain) is rebuilt from its callers. one call before pressing Accept couldn't be identified and is skipped.
-			-- logs go to BMLog / print with "[Trade] "
 			do
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -41634,7 +39401,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- turns a dropdown value (string, list or set) into a list of names
 				local function toList(value)
 					local list = {}
 					local normalize = getgenv().NormalizeSelectedItems
@@ -41662,7 +39428,6 @@ Private server travel needs teleport queue support]],
 					return toList(isMain and getgenv().TradeItemMain or getgenv().TradeItemAlt or {})
 				end
 
-				-- see TradeInfo
 				local function inventoryCount(item)
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					if not stats then
@@ -41714,7 +39479,6 @@ Private server travel needs teleport queue support]],
 					return true
 				end
 
-				-- how many items this side still has to send
 				local function stockFor(isMain)
 					local total = 0
 					for _, name in ipairs(pickedNames(isMain)) do
@@ -41730,7 +39494,6 @@ Private server travel needs teleport queue support]],
 					getgenv().tradeStockFor = stockFor
 				end
 
-				-- clicks a GUI button (firesignal, else its connections); true when it could
 				local function clickButton(button)
 					if not button then
 						return false
@@ -41754,7 +39517,6 @@ Private server travel needs teleport queue support]],
 					return playerGui and playerGui:FindFirstChild("TradeGUI")
 				end
 
-				-- opens the trade request through the trade menu; true when it clicked
 				local function requestTrade()
 					local playerGui = localPlayer:FindFirstChild("PlayerGui")
 					local menu = playerGui and playerGui:FindFirstChild("TradeMenu")
@@ -41775,7 +39537,6 @@ Private server travel needs teleport queue support]],
 					return clickButton(trade)
 				end
 
-				-- accept every pending trade request
 				local function acceptPending()
 					local playerGui = localPlayer:FindFirstChild("PlayerGui")
 					local menu = playerGui and playerGui:FindFirstChild("TradeMenu")
@@ -41799,7 +39560,6 @@ Private server travel needs teleport queue support]],
 					return any
 				end
 
-				-- add up to `count` of one item through ReplicatedStorage.trade
 				local function addItem(name)
 					if not name or name == "" then
 						return 0
@@ -41837,7 +39597,6 @@ Private server travel needs teleport queue support]],
 					return added
 				end
 
-				-- adds the picked items to the trade window; returns how many
 				local function addItems(isMain)
 					local names = pickedNames(isMain)
 					if #names == 0 then
@@ -41855,7 +39614,6 @@ Private server travel needs teleport queue support]],
 					return total
 				end
 
-				-- accepts the trade window and waits for the other side
 				local function acceptAndWait()
 					local gui = tradeGui()
 					local main = gui and gui:FindFirstChild("Main")
@@ -41877,7 +39635,6 @@ Private server travel needs teleport queue support]],
 					until not (tradeGui() and getgenv().AutoTrade and not (tick() - started > 120))
 				end
 
-				-- alt side
 				spawnLoop("TradeAlt", function(alive)
 					while alive() do
 						task.wait(1)
@@ -41920,7 +39677,6 @@ Private server travel needs teleport queue support]],
 					end
 				end)
 
-				-- main side
 				spawnLoop("TradeMain", function(alive)
 					while alive() do
 						task.wait(1)
@@ -41943,23 +39699,12 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- auto craft bait (Fishing tab, "Craft Bait")
-			--   loop, craft one bait (CraftingRemote:InvokeServer), batch, amounts, selected baits
-			--   plan = min(amount, craftable, room), npc = workspace.NPCs[CraftNPCName or "Blacksmith Sen"]
-			-- used by FarmStatusText: getgenv().craftableCount(bait), getgenv().craftWorkPending(), getgenv().baitCount
-			-- missing pieces:
-			--  * the fish rarity table (fish name -> "Common" | "Rare" | "Legendary") isn't in the code. getgenv().FishRarity is used if set, otherwise
-			--    it looks for a ModuleScript in ReplicatedStorage with "fish" in the name (guess). with no table the loop says "no <rarity> fish to spend"
-			--    and waits CraftRetryDelay (60s), it never sends a wrong CraftingRemote call
-			--  * going to the blacksmith and crafting was missing after the "left before the trip could start" check: tween next to the npc, wait,
-			--    craft the plan. nearCraftNPC = within CraftNPCRange (20) of the npc (guess)
 			do
 				local Players = game:GetService("Players")
 				local ReplicatedStorage = game:GetService("ReplicatedStorage")
 				local HttpService = game:GetService("HttpService")
 				local localPlayer = Players.LocalPlayer
 
-				-- runs `body` in a loop until another spawnLoop with the same name replaces it
 				local function spawnLoop(name, body)
 					local loops = getgenv().__TensenLoops
 					if type(loops) ~= "table" then
@@ -42001,7 +39746,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- turns a dropdown value (string, list or set) into a list
 				local function toList(value)
 					local list = {}
 					if type(value) == "table" then
@@ -42017,7 +39761,6 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- the player's inventory decoded from their stats, or nil
 				local function inventoryData()
 					local stats = ReplicatedStorage:FindFirstChild("Stats" .. localPlayer.Name)
 					local inventory = stats
@@ -42043,9 +39786,8 @@ Private server travel needs teleport queue support]],
 					return data and tonumber(data[name]) or 0
 				end
 
-				-- fish rarity (missing, see above)
 				local RARITIES = { Common = true, Rare = true, Legendary = true }
-				-- the rarity in a rarity table entry (string or first element), or nil
+
 				local function rarityOf(entry)
 					if type(entry) == "string" then
 						return entry
@@ -42062,7 +39804,7 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 				local discovered, discoveredAt = nil, 0
-				-- fish rarity per name, read from the game's modules; nil when not found
+
 				local function discoverRarity()
 					local result = {}
 					local scanned = 0
@@ -42083,7 +39825,6 @@ Private server travel needs teleport queue support]],
 								continue
 							end
 
-							-- collects fish rarities from a nested module table
 							local function walk(t, depth)
 								for k, v in pairs(t) do
 									if type(k) == "string" then
@@ -42106,7 +39847,7 @@ Private server travel needs teleport queue support]],
 					end
 					return nil
 				end
-				-- fish rarity per name: the FishRarity setting, else read from the game
+
 				local function rarityTable()
 					local given = getgenv().FishRarity
 					if type(given) == "table" and next(given) ~= nil then
@@ -42122,7 +39863,6 @@ Private server travel needs teleport queue support]],
 					return discovered or {}
 				end
 
-				-- numbers
 				local function baitRarity(bait)
 					return (string.gsub(bait, " Fish Bait", ""))
 				end
@@ -42137,7 +39877,6 @@ Private server travel needs teleport queue support]],
 					return total
 				end
 
-				-- how many bait of a kind can be crafted from the fish we have
 				local function craftableCount(bait, inventory)
 					inventory = inventory or inventoryData()
 					if type(inventory) ~= "table" then
@@ -42152,7 +39891,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().craftableCount = getgenv().craftableCount or craftableCount
 
-				-- how many bait of a kind to craft per trip (CraftAmount* settings)
 				local function craftAmount(bait)
 					local rarity = baitRarity(bait)
 					if rarity == "Rare" then
@@ -42164,13 +39902,12 @@ Private server travel needs teleport queue support]],
 					return getgenv().CraftAmountCommon or 50
 				end
 
-				-- how many bait to craft now (capped by CraftMaxBait and what we can make), and the counts
-				local function toCraft(bait, inventory) -- (how many to make now, craftable, have)
+				local function toCraft(bait, inventory)
 					local max = getgenv().CraftMaxBait or 300
 					local have = tonumber(inventory[bait]) or 0
 					local room = max - have
 					if room <= 0 then
-						return 0, 0, have -- the original had an anti-tamper check here that always took this return
+						return 0, 0, have
 					end
 					local craftable = craftableCount(bait, inventory)
 					return math.min(craftAmount(bait), craftable, room), craftable, have
@@ -42180,7 +39917,6 @@ Private server travel needs teleport queue support]],
 					return toList(getgenv().CurrentFishBaitToCraft)
 				end
 
-				-- builds the plan (the name is mine), used by the loop and craftWorkPending
 				local function craftPlan()
 					local inventory = inventoryData()
 					if not inventory then
@@ -42204,7 +39940,6 @@ Private server travel needs teleport queue support]],
 						return (craftPlan()) == true
 					end
 
-				-- npc
 				local function npcName()
 					return tostring(getgenv().CraftNPCName or "Blacksmith Sen")
 				end
@@ -42223,7 +39958,7 @@ Private server travel needs teleport queue support]],
 							or npc:FindFirstChildWhichIsA("BasePart")
 						)
 				end
-				local function nearCraftNPC() -- guess, not in the original
+				local function nearCraftNPC()
 					local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
 					local target = npcRoot(getCraftNPC())
 					if not root or not target then
@@ -42232,8 +39967,7 @@ Private server travel needs teleport queue support]],
 					return (root.Position - target.Position).Magnitude <= (getgenv().CraftNPCRange or 20)
 				end
 
-				-- crafting
-				local function craftOne(bait) -- returns ok, message, amount gained
+				local function craftOne(bait)
 					local rarity = baitRarity(bait)
 					local inventory = inventoryData()
 					if type(inventory) ~= "table" then
@@ -42297,7 +40031,6 @@ Private server travel needs teleport queue support]],
 					return true, "crafted", gained
 				end
 
-				-- crafts the planned bait amounts at the crafting NPC; returns how many were crafted
 				local function craftBatch(plan)
 					local max = getgenv().CraftMaxBait or 300
 					local total = 0
@@ -42333,14 +40066,13 @@ Private server travel needs teleport queue support]],
 						end
 						total += done
 						if done > 0 then
-							-- the original keeps going after `if n3 > 0 then` but that part is missing, a log line is the safe choice
+
 							log(string.format("[Craft] %s: made %d", bait, done))
 						end
 					end
 					return total
 				end
 
-				-- the loop
 				local function waitForFishing()
 					if not (getgenv().IsFishing or getgenv().FishingBusy) then
 						return
@@ -42415,7 +40147,7 @@ Private server travel needs teleport queue support]],
 						getgenv().CraftWaitedTween = false
 						local near = getgenv().CraftNeedsTrip == false or nearCraftNPC()
 						if near then
-							-- craft in place
+
 							getgenv().CraftingTrip = true
 							waitForFishing()
 							local made = 0
@@ -42467,7 +40199,7 @@ Private server travel needs teleport queue support]],
 								log(string.format("[Craft] %s left before the trip could start", npcName()))
 								return
 							end
-							-- rebuilt middle of the trip: go next to the npc, then craft
+
 							local root = npcRoot(npc)
 							if root then
 								tweenTo({
@@ -42509,14 +40241,10 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- jump power keep
 			do
-				-- re-applies the "Jump Power" slider (getgenv().CustomJumpPower) on every new character
-				-- the slider callback only sets the current character. a respawn resets JumpPower, so this hook keeps it (written from that,
-				-- not copied from anything). KeepJumpPower = false turns it off. 0 = game default, like the slider says
+
 				local localPlayer = game:GetService("Players").LocalPlayer
 
-				-- keeps the custom jump power on a character
 				local function apply(character)
 					task.wait()
 					if getgenv().KeepJumpPower == false then
@@ -42535,7 +40263,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- a second load replaces the connection instead of adding another
 				local old = getgenv().__TensenJumpPowerConn
 				if old then
 					pcall(function()
@@ -42547,16 +40274,6 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- esp renderer (Player ESP + Island ESP)
-			-- the ESP tab and ESPIsTeammate are in the hub, the renderer wasn't. this has:
-			--   the "TensenESP" ScreenGui, theme lookup, getInstance, corner/colour helpers (rainbow / menu accent), text width cache,
-			--   distance format, card builder, card scale, bar width, gradients, ESPSetProp, card updater, per-player entries + PlayerRemoving cleanup
-			--   the RenderStepped step: refresh-rate gate, idle gate, player loop (card, highlight, tracer), island loop (card, pin, ring),
-			--   then the battle royale markers
-			--   stamina, held tool name, fruit text, island position
-			-- rebuilt by hand (marked): second half of the card updater (hp fill, alpha / scale / glow / gradient, stamina colours),
-			-- the non-tracer branch of the player loop, the island pin / ring builder, the bag-fruit lookup
-			-- other code gets to the cards through getgenv().__TensenESPApi
 			do
 				local Players = game:GetService("Players")
 				local RunService = game:GetService("RunService")
@@ -42566,7 +40283,6 @@ Private server travel needs teleport queue support]],
 
 				getgenv().ESP = getgenv().ESP or {}
 
-				-- reload: drop the old step and clean up its gui
 				if getgenv().__TensenESPConn then
 					pcall(function()
 						getgenv().__TensenESPConn:Disconnect()
@@ -42614,7 +40330,6 @@ Private server travel needs teleport queue support]],
 				tracersFrame.ZIndex = 1
 				tracersFrame.Parent = gui
 
-				-- theme + small helpers
 				local PALETTE = {
 					CardBg = Color3.fromRGB(24, 24, 24),
 					Border = Color3.fromRGB(35, 35, 35),
@@ -42635,7 +40350,6 @@ Private server travel needs teleport queue support]],
 				}
 				local theme = PALETTE
 
-				-- colour of a card part. "Card follow theme" off = your own card colours (ESP.CardBgColor / CardTextColor / CardSubColor / CardTrackColor)
 				local function themeColor(name)
 					local esp = getgenv().ESP
 					if esp and esp.CardFollowTheme == false and FOLLOW[name] then
@@ -42644,14 +40358,12 @@ Private server travel needs teleport queue support]],
 					return theme and theme[name] or PALETTE[name]
 				end
 
-				-- called every 0.5s by the render step: follow the ui library's current theme
 				local function refreshTheme()
 					local lib = getgenv().TensenUILib
 					local name = lib and lib.GetTheme and lib:GetTheme()
 					theme = lib and lib.Themes and name and lib.Themes[name] or PALETTE
 				end
 
-				-- creates an instance and sets its properties (Parent last)
 				local function getInstance(className, props)
 					local inst = Instance.new(className)
 					for k, v in pairs(props) do
@@ -42667,7 +40379,6 @@ Private server travel needs teleport queue support]],
 					getInstance("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
 				end
 
-				-- marker colour: rainbow, menu accent, or your colour for `key`
 				local function colorFor(key, phase, espOverride)
 					local esp = espOverride or getgenv().ESP
 					if esp.Rainbow then
@@ -42679,10 +40390,9 @@ Private server travel needs teleport queue support]],
 					return getgenv().ESPColor(key)
 				end
 
-				-- text width, cached (4000 entries max)
 				local widthCache = {}
 				local widthCount = 0
-				-- pixel width of a text (cached)
+
 				local function textWidth(text, size, font)
 					local key = text .. "|" .. size .. "|" .. font.Name
 					local cached = widthCache[key]
@@ -42707,9 +40417,8 @@ Private server travel needs teleport queue support]],
 					return string.format("%d studs", math.floor(studs))
 				end
 
-				-- ESPSetProp(instance, property, value): only writes when the value changed
 				local propCache = setmetatable({}, { __mode = "k" })
-				-- sets a property only when the value changed (cached per instance)
+
 				local function setProp(inst, prop, value)
 					local c = propCache[inst]
 					if not c then
@@ -42723,7 +40432,6 @@ Private server travel needs teleport queue support]],
 				end
 				getgenv().ESPSetProp = setProp
 
-				-- "Card Size" slider (percent), phones start at 60
 				local function cardScale()
 					return math.clamp(
 						tonumber(getgenv().ESP.CardSize) or (getgenv().ESPIsMobile() and 60 or 100),
@@ -42732,12 +40440,10 @@ Private server travel needs teleport queue support]],
 					) / 100
 				end
 
-				-- width of a card's hp / stamina bars
 				local function barWidth(card)
 					return math.clamp(card.width - 20, 24, 70)
 				end
 
-				-- read through getfenv() on purpose
 				local keypoint = getfenv().NumberSequenceKeypoint
 				local SPIN = NumberSequence.new({
 					keypoint.new(0, 0.8),
@@ -42748,7 +40454,6 @@ Private server travel needs teleport queue support]],
 				})
 				local FLAT = NumberSequence.new(0.55)
 
-				-- the card
 				local function newCard(withBars)
 					local holder = getInstance("Frame", {
 						AnchorPoint = Vector2.new(0.5, 1),
@@ -42874,9 +40579,6 @@ Private server travel needs teleport queue support]],
 					return HP_RED
 				end
 
-				-- per-frame update of one card:
-				--   card, pos (Vector2, bottom center), target alpha (1 on screen / 0), accent colour, phase, title, sub text, hp (0..1 or nil), dt,
-				--   size factor, ESP table override (battle royale) or nil, stamina (0..1 or nil), team colour (or nil)
 				local function updateCard(
 					card,
 					pos,
@@ -42904,7 +40606,6 @@ Private server travel needs teleport queue support]],
 					local textSize = math.clamp(tonumber(esp.TextSize) or 12, 9, 18)
 					local subSize = math.max(textSize - 2, 8)
 
-					-- text + width, only when something changed
 					if title ~= card.lastTitle or sub ~= card.lastSub or textSize ~= card.lastSize then
 						card.lastTitle = title
 						card.lastSub = sub
@@ -42913,13 +40614,12 @@ Private server travel needs teleport queue support]],
 						card.sub.Text = sub or ""
 						card.title.TextSize = textSize
 						card.sub.TextSize = subSize
-						-- rebuilt: only the end of the width math survived, math.max(max(titleWidth, subWidth) + 22, 70)
+
 						local titleW = title and title ~= "" and textWidth(title, textSize, Enum.Font.GothamBold) or 0
 						local subW = sub and sub ~= "" and textWidth(sub, subSize, Enum.Font.Gotham) or 0
 						card.width = math.max(math.max(titleW, subW) + 22, 70)
 					end
 
-					-- layout: title / sub Visible, Position, Size, running y, holder size. the bars' y step is rebuilt (5 = 2px bar + 3px gap)
 					local y = 5
 					setProp(card.title, "Visible", title ~= nil)
 					if title ~= nil then
@@ -42937,7 +40637,7 @@ Private server travel needs teleport queue support]],
 					if card.track then
 						setProp(card.track, "Visible", hp ~= nil)
 						if hp ~= nil then
-							-- rebuilt: hp bar (smoothed fill, green / amber / red)
+
 							card.hp += (hp - card.hp) * math.min(1, dt * 8)
 							local shown = math.clamp(card.hp, 0, 1)
 							setProp(card.track, "Position", UDim2.fromOffset(10, y + 1))
@@ -42951,14 +40651,14 @@ Private server travel needs teleport queue support]],
 					if card.track2 then
 						setProp(card.track2, "Visible", stamina ~= nil)
 						if stamina ~= nil then
-							-- smoothed stamina, track / fill position and size
+
 							local current = card.stam
 							card.stam = current + (stamina - current) * math.min(1, dt * 8)
 							local shown = math.clamp(card.stam, 0, 1)
 							setProp(card.track2, "Position", UDim2.fromOffset(10, y + 1))
 							setProp(card.track2, "Size", UDim2.fromOffset(trackW, 2))
 							setProp(card.fill2, "Size", UDim2.fromScale(shown, 1))
-							-- rebuilt: colours (only the 0.4 lerp toward black for the team colour and the ESPColor lookup survived)
+
 							setProp(card.fill2, "BackgroundColor3", getgenv().ESPColor("PlayerStaminaColor"))
 							setProp(
 								card.track2,
@@ -42972,8 +40672,6 @@ Private server travel needs teleport queue support]],
 					setProp(card.holder, "Position", UDim2.fromOffset(pos.X, pos.Y))
 					setProp(card.holder, "Visible", true)
 
-					-- appearance: easing (1 - alpha)^2, UIScale, GroupTransparency = 1 - 0.94 * eased, CardBg lookup.
-					-- rebuilt: the exact UIScale value (0.85 pop-in * size factor * Card Size) and everything after (colours, glow, gradient), from the builder's start values
 					local alpha = card.alpha
 					local eased = 1 - (1 - alpha) * (1 - alpha)
 					setProp(card.scale, "Scale", (0.85 + 0.15 * eased) * (sizeFactor or 1) * cardScale())
@@ -42994,10 +40692,8 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- per-player entries
 				local entries = {}
 
-				-- removes a player's ESP card
 				local function removePlayerEntry(player)
 					local e = entries[player]
 					if not e then
@@ -43020,7 +40716,6 @@ Private server travel needs teleport queue support]],
 
 				local removingConn = Players.PlayerRemoving:Connect(removePlayerEntry)
 
-				-- the ESP card entry for a player, created on first use
 				local function getPlayerEntry(player)
 					local e = entries[player]
 					if e then
@@ -43059,7 +40754,6 @@ Private server travel needs teleport queue support]],
 					return e
 				end
 
-				-- player card text helpers
 				local function isTeammate(player)
 					local f = getgenv().ESPIsTeammate
 					if not f then
@@ -43069,12 +40763,10 @@ Private server travel needs teleport queue support]],
 					return ok and result == true
 				end
 
-				-- the player's data folder (same as in ESPIsTeammate)
 				local function statsFolder(player)
 					return ReplicatedStorage:FindFirstChild("Stats" .. player.Name)
 				end
 
-				-- stamina and max stamina of a player, or nil
 				local function staminaOf(player)
 					local folder = statsFolder(player)
 					local stamina = folder and folder:FindFirstChild("Stamina")
@@ -43090,7 +40782,6 @@ Private server travel needs teleport queue support]],
 					return value, maximum
 				end
 
-				-- first Tool in the character ("Show Weapon" text)
 				local function weaponText(player)
 					local character = player.Character
 					if not character then
@@ -43104,8 +40795,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- the fruit a player ate, from their data folder. stat names come from getgenv().ESPFruitStatKeys (not in the code),
-				-- without it every child with "fruit" in the name is tried
 				local function stringStat(child)
 					local ok, value = pcall(function()
 						return child.Value
@@ -43116,7 +40805,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- the fruit a player has eaten, from their stats folder
 				local function eatenFruit(folder)
 					if not folder then
 						return nil
@@ -43166,7 +40854,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- a fruit tool in the character ("held") or backpack ("bag"), fruit names from getgenv().fruitNameSet()
 				local function toolFruit(container)
 					if not container then
 						return nil
@@ -43185,7 +40872,6 @@ Private server travel needs teleport queue support]],
 
 				local fruitCache = setmetatable({}, { __mode = "k" })
 
-				-- fruit line of the card, cached 5s per player
 				local function fruitText(player)
 					local cached = fruitCache[player]
 					if cached and tick() - cached.at < 5 then
@@ -43219,17 +40905,15 @@ Private server travel needs teleport queue support]],
 					return text
 				end
 
-				-- island entries
 				local islandEntries = {}
 
-				-- the ESP card entry for an island, created on first use
 				local function getIslandEntry(model)
 					local e = islandEntries[model]
 					if e then
 						return e
 					end
 					e = { card = newCard(false), at = 0 }
-					-- rebuilt: pin and ring, sizes match what the render step sets every frame
+
 					e.pin = getInstance("Frame", {
 						AnchorPoint = Vector2.new(0.5, 0.5),
 						BorderSizePixel = 0,
@@ -43255,7 +40939,6 @@ Private server travel needs teleport queue support]],
 					return e
 				end
 
-				-- where the island marker goes: center of the bounding box, raised by half its height + 10
 				local function islandPosition(model)
 					local ok, boxCFrame, boxSize = pcall(function()
 						local cf, size = model:GetBoundingBox()
@@ -43270,7 +40953,6 @@ Private server travel needs teleport queue support]],
 					return pivotOk and pivot and pivot.Position or nil
 				end
 
-				-- shared api for the battle royale markers
 				local api = {
 					gui = gui,
 					tracersFrame = tracersFrame,
@@ -43286,14 +40968,12 @@ Private server travel needs teleport queue support]],
 				}
 				getgenv().__TensenESPApi = api
 
-				-- the render step
 				local idleSince = nil
 				local accumulated = 0
 				local lastStep = 0
 				local lastHousekeeping = 0
 				local camera = workspace.CurrentCamera
 
-				-- one ESP frame: updates every player, island and object card on screen
 				local function step(dtFrame)
 					local esp = getgenv().ESP
 					local currentCamera = workspace.CurrentCamera or camera
@@ -43301,7 +40981,6 @@ Private server travel needs teleport queue support]],
 						return
 					end
 
-					-- idle gate: with everything off the step keeps going for 1.5s (cards fade out), then does nothing
 					if esp.Players or esp.Islands or esp.Chests or esp.Medals or esp.Vendings or esp.Trainers then
 						idleSince = nil
 					else
@@ -43333,7 +41012,6 @@ Private server travel needs teleport queue support]],
 					local pulse = esp.Pulse and (math.sin(now * 3) + 1) / 2 or 0.5
 					local pulseStep = math.floor(pulse * 6 + 0.5) / 6
 
-					-- screen position of a world point, and whether it is on screen
 					local function project(worldPos)
 						local screenPos, onScreen = currentCamera:WorldToViewportPoint(worldPos)
 						onScreen = onScreen
@@ -43345,7 +41023,6 @@ Private server travel needs teleport queue support]],
 						return Vector2.new(screenPos.X, screenPos.Y), onScreen
 					end
 
-					-- players
 					local seen = {}
 					local maxDist = tonumber(esp.PlayerMaxDist) or 3000
 					for index, player in ipairs(Players:GetPlayers()) do
@@ -43453,7 +41130,6 @@ Private server travel needs teleport queue support]],
 							teamColor
 						)
 
-						-- highlight
 						if shown and esp.PlayerHighlight then
 							if e.hl.Adornee ~= char then
 								e.hl.Adornee = char
@@ -43467,7 +41143,6 @@ Private server travel needs teleport queue support]],
 							setProp(e.hl, "Enabled", false)
 						end
 
-						-- tracer (rebuilt: the "tracers off / card off screen" branch fades the line out)
 						e.lineAlpha += (((esp.PlayerTracers and onScreenAlpha == 1) and 1 or 0) - e.lineAlpha) * math.min(
 							1,
 							dt * 12
@@ -43501,7 +41176,6 @@ Private server travel needs teleport queue support]],
 						end
 					end
 
-					-- islands
 					local islands = workspace:FindFirstChild("Islands")
 					local liveIslands = {}
 					local islandMax = tonumber(esp.IslandMaxDist) or 30000
@@ -43582,25 +41256,16 @@ Private server travel needs teleport queue support]],
 						islandEntries[model] = nil
 					end
 
-					-- Battle Royale markers (chests, medals, vending machines, trainers)
 					local br = api.br
 					if br then
 						br(now, dt, position, project, pulse, esp)
 					end
 				end
 
-				-- the connect call was missing, the step takes frame time so RenderStepped
 				getgenv().__TensenESPConn = RunService.RenderStepped:Connect(step)
 				getgenv().__TensenESPRemoving = removingConn
 			end
 
-			-- esp, battle royale markers (Chest / Medal / Vending Machine / Trainer ESP). needs getgenv().__TensenESPApi
-			--   scan loop: every 2s while Chests / Medals / Vendings / Trainers is on, run the scan (pcall'd)
-			--   scan: workspace.Effects children -> medals and chests, vending machines, trainers, clears stale entries
-			--   cull: distance filter, nearest `BRMaxCards` per type, drop markers of removed entries (every 0.2s)
-			--   show: per-type loops (colour key, title, sub text, y offset), br style, pulse, highlight cap
-			-- rebuilt / guessed (marked): chest test, medal label, vending containers, trainer detection and its npc containers,
-			-- family -> rarity table (not in the code, set getgenv().ChestFamilyRarity = { family = "Rare", ... }), and the marker show routine
 			do
 				local api = getgenv().__TensenESPApi
 				if not api then
@@ -43621,7 +41286,6 @@ Private server travel needs teleport queue support]],
 				getgenv().TrainersSeen = getgenv().TrainersSeen or {}
 				getgenv().TrainerFound = getgenv().TrainerFound or false
 
-				-- rarity -> esp toggle key / colour key (names from the esp defaults in the hub)
 				local RARITY_FLAG = {
 					Common = "ChestCommon",
 					Uncommon = "ChestUncommon",
@@ -43638,18 +41302,15 @@ Private server travel needs teleport queue support]],
 					Unknown = "ChestUnknownColor",
 				}
 
-				-- style table passed to the card updater instead of getgenv().ESP
 				local brStyle =
 					{ TextSize = 12, AnimatedBorder = true, Rainbow = false, MenuAccent = false, Pulse = true }
 
-				-- entries by model, raw lists (from the scan), culled lists (for drawing), marker pools
 				local chestEntries, medalEntries, vendingEntries, trainerEntries = {}, {}, {}, {}
 				local chestRaw, medalRaw, vendingRaw, trainerRaw = {}, {}, {}, {}
 				local chestList, medalList, vendingList, trainerList = {}, {}, {}, {}
 				local chestPool, medalPool, vendingPool, trainerPool = {}, {}, {}, {}
 				local lastCull = 0
 
-				-- markers
 				local function clearMarker(pool, key)
 					local m = pool[key]
 					if not m then
@@ -43670,7 +41331,6 @@ Private server travel needs teleport queue support]],
 					pool[key] = nil
 				end
 
-				-- rebuilt: same parts as a player entry
 				local function getMarker(pool, entry)
 					local m = pool[entry]
 					if m then
@@ -43709,7 +41369,6 @@ Private server travel needs teleport queue support]],
 					return m
 				end
 
-				-- rebuilt: (pool, entry, index, colour, title, sub, distance, y offset)
 				local function showMarker(ctx, pool, entry, index, color, title, sub, magnitude, yOffset)
 					local esp = ctx.esp
 					local m = getMarker(pool, entry)
@@ -43767,7 +41426,6 @@ Private server travel needs teleport queue support]],
 					end
 				end
 
-				-- scan checks
 				local function isMedal(instance)
 					if not instance:IsA("Model") then
 						return false
@@ -43779,19 +41437,16 @@ Private server travel needs teleport queue support]],
 					return string.find(name, "medal", 1, true) ~= nil
 				end
 
-				-- medal marker text (guess)
 				local function medalLabel()
 					return "Medal"
 				end
 
-				-- a chest is a Model with "chest" in the name (guess)
 				local function isChest(instance)
 					return instance:IsA("Model") and string.find(string.lower(instance.Name), "chest", 1, true) ~= nil
 				end
 
-				-- chest family from the Weld names "Meshes/<family>_...", mapped to a rarity. the mapping isn't in the code
 				local unknownFamilies = {}
-				-- a chest's rarity from its welds, logging chest families it does not know
+
 				local function chestRarity(instance)
 					local families = getgenv().ChestFamilyRarity or {}
 					for _, descendant in ipairs(instance:GetDescendants()) do
@@ -43835,7 +41490,6 @@ Private server travel needs teleport queue support]],
 					return string.find(name, "vending", 1, true) ~= nil or string.find(name, "vender", 1, true) ~= nil
 				end
 
-				-- the label for a vending machine and its stock
 				local function vendingLabel(instance)
 					local attribute
 					pcall(function()
@@ -43849,7 +41503,6 @@ Private server travel needs teleport queue support]],
 						attribute
 				end
 
-				-- vending machine "stock" text: its Stock / Remaining attribute, else nil (guess)
 				local function vendingStock(instance)
 					local value
 					pcall(function()
@@ -43861,7 +41514,6 @@ Private server travel needs teleport queue support]],
 					return nil
 				end
 
-				-- where vending machines are: Effects and workspace's direct children (guess)
 				local function vendingContainers()
 					local out = {}
 					local effects = workspace:FindFirstChild("Effects")
@@ -43872,7 +41524,6 @@ Private server travel needs teleport queue support]],
 					return out
 				end
 
-				-- models that are never trainers
 				local function notTrainer(instance)
 					local name = string.lower(instance.Name)
 					for _, skip in ipairs(getgenv().TrainerNotNames or {}) do
@@ -43897,8 +41548,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- (isTrainer, label, why). a trainer is an npc in a ForceField (TrainerNeedsForceField == false: every npc counts)
-				-- or a name in getgenv().TrainerNames (guess)
 				local function detectTrainer(model)
 					if notTrainer(model) then
 						return false
@@ -43926,7 +41575,6 @@ Private server travel needs teleport queue support]],
 					return false
 				end
 
-				-- every npc model (workspace.NPCs children with a Humanoid)
 				local function eachNPC(callback)
 					local npcs = workspace:FindFirstChild("NPCs")
 					if not npcs then
@@ -43946,7 +41594,6 @@ Private server travel needs teleport queue support]],
 					return ok and result and result.Position or nil
 				end
 
-				-- the scan
 				local function scan()
 					local effects = workspace:FindFirstChild("Effects")
 					if not effects then
@@ -44105,12 +41752,10 @@ Private server travel needs teleport queue support]],
 					chestRaw, medalRaw, vendingRaw, trainerRaw = chests, medals, vendings, trainers
 				end
 
-				-- cull: nearest `BRMaxCards` per type within range, everything else loses its marker
 				local function byDistance(a, b)
 					return a.dist < b.dist
 				end
 
-				-- keeps the closest enabled entries within maxDist, at most maxCards
 				local function cullType(raw, enabled, maxDist, maxCards, position, pool, accept)
 					local list = {}
 					if enabled then
@@ -44141,7 +41786,6 @@ Private server travel needs teleport queue support]],
 					return list
 				end
 
-				-- picks which chests, medals, vendings and trainers get ESP cards this frame
 				local function cull(position)
 					local esp = getgenv().ESP
 					local maxCards = math.max(tonumber(esp.BRMaxCards) or 60, 1)
@@ -44182,7 +41826,6 @@ Private server travel needs teleport queue support]],
 					)
 				end
 
-				-- show part of the render step, called by the esp core every refresh
 				local function renderWorldCards(now, dt, position, project, pulse, esp)
 					if esp.Chests or esp.Medals or esp.Vendings or esp.Trainers then
 						if now - lastCull > 0.2 then
@@ -44292,7 +41935,6 @@ Private server travel needs teleport queue support]],
 				end
 				api.br = renderWorldCards
 
-				-- scan loop, replaces any older copy on reload
 				local loops = getgenv().__TensenLoops
 				if type(loops) ~= "table" then
 					loops = {}
@@ -44312,13 +41954,6 @@ Private server travel needs teleport queue support]],
 				end)
 			end
 
-			-- auto factory: "is the rose kingdom factory open" check. auto farm reads it as getgenv().FactoryPending
-			-- the Auto Factory toggle has no loop of its own, it only
-			--   * makes auto farm wait while the factory is open (second sea)
-			--   * makes the m1 loops use the boss hit delay and adds workspace.Env.FactoryPool.hitbox within 50 studs to the targets
-			--   * counts as a farm flag everywhere
-			-- it's labelled "Auto Factory (WIP)" in the hub
-			-- label: workspace.Islands["Rose Kingdom"].Factory.FrontDoor.Top.BillboardGui.TextLabel
 			getgenv().factoryDoorLabel = getgenv().factoryDoorLabel
 				or function()
 					local islands = workspace:FindFirstChild("Islands")
@@ -44330,7 +41965,6 @@ Private server travel needs teleport queue support]],
 					return billboardGui and billboardGui:FindFirstChild("TextLabel")
 				end
 
-			-- door says CLOSED -> false, OPEN -> true, anything else (no label / other text) -> true
 			getgenv().FactoryPending = getgenv().FactoryPending
 				or function()
 					local label = getgenv().factoryDoorLabel()
